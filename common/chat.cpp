@@ -2000,18 +2000,28 @@ common_chat_msg common_chat_parse(const common_chat_input &         input,
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
-common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
-                                      const common_chat_input &         input,
-                                      bool                              is_partial,
-                                      const common_chat_parser_params & params) {
+// The parser to run, a pure content parser when the template gave none
+static const common_peg_arena & chat_peg_effective_parser(const common_peg_arena & src_parser) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
-    const common_peg_arena & parser = src_parser.empty() ? content_only : src_parser;
 
     if (src_parser.empty()) {
         LOG_DBG("No parser definition detected, assuming pure content parser.");
     }
+    return src_parser.empty() ? content_only : src_parser;
+}
+
+static common_chat_msg common_chat_peg_to_msg(const common_peg_parse_context &  ctx,
+                                              const common_peg_parse_result &   result,
+                                              bool                              is_partial,
+                                              const common_chat_parser_params & params);
+
+common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
+                                      const common_chat_input &         input,
+                                      bool                              is_partial,
+                                      const common_chat_parser_params & params) {
+    const common_peg_arena & parser = chat_peg_effective_parser(src_parser);
 
     common_chat_input effective_input = input;
     effective_input.prepend(params.generation_prompt);
@@ -2028,7 +2038,13 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
     auto result = parser.parse(ctx);
+    return common_chat_peg_to_msg(ctx, result, is_partial, params);
+}
 
+static common_chat_msg common_chat_peg_to_msg(const common_peg_parse_context &  ctx,
+                                              const common_peg_parse_result &   result,
+                                              bool                              is_partial,
+                                              const common_chat_parser_params & params) {
     if (result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured
         // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
@@ -2148,10 +2164,40 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
 }
 
+common_chat_msg common_chat_session::parse_appended(bool is_partial) {
+    const common_peg_arena & parser = chat_peg_effective_parser(parser_params.parser);
+
+    // an append with no text still parses, so the generation prompt and the new input go in together
+    std::string              text;
+    std::vector<llama_token> tokens;
+    if (!parse_primed) {
+        parse_primed = true;
+        parse_state  = common_peg_incremental_parse(parser_params.debug ? COMMON_PEG_PARSE_FLAG_DEBUG : COMMON_PEG_PARSE_FLAG_NONE);
+        text         = parser_params.generation_prompt.text;
+        tokens       = parser_params.generation_prompt.tokens;
+    }
+    if (parse_fed < input.size()) {
+        auto fresh = input.substr(parse_fed);
+        text += fresh.text;
+        tokens.insert(tokens.end(), fresh.tokens.begin(), fresh.tokens.end());
+        parse_fed = input.size();
+    }
+
+    if (is_partial) {
+        parse_state.append(parser, text, tokens);
+    } else {
+        if (!text.empty()) {
+            parse_state.append(parser, text, tokens);
+        }
+        parse_state.finish(parser);
+    }
+    return common_chat_peg_to_msg(parse_state.context(), parse_state.result(), is_partial, parser_params);
+}
+
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto msg = common_chat_parse(input, true, parser_params);
+    auto msg = parse_appended(true);
     if (!msg.empty()) {
         result = std::move(msg);
     }
@@ -2162,7 +2208,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto msg = common_chat_parse(input, false, parser_params);
+    auto msg = parse_appended(false);
     if (!msg.empty()) {
         result = std::move(msg);
     }

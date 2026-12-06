@@ -316,6 +316,22 @@ struct leaf_parser_executor {
     common_peg_parse_context & ctx;
     size_t start_pos;
 
+    // A scanning parser picks up from here, it scanned the input before this in an earlier parse
+    size_t resume_pos;
+    int    resume_count;
+
+    // The first position the parser could not decide without input past the end, and its match count there.
+    // Resuming from it after an append gives the same result as starting over.
+    size_t eof_pos   = std::string::npos;
+    int    eof_count = 0;
+
+    void at_eof(size_t pos, int count = 0) {
+        if (eof_pos == std::string::npos) {
+            eof_pos   = pos;
+            eof_count = count;
+        }
+    }
+
     common_peg_parse_result operator()(const common_peg_epsilon_parser & /* p */) const {
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos);
     }
@@ -327,17 +343,19 @@ struct leaf_parser_executor {
         );
     }
 
-    common_peg_parse_result operator()(const common_peg_end_parser & /* p */) const {
-        return common_peg_parse_result(
-            start_pos >= ctx.input.size() ? COMMON_PEG_PARSE_RESULT_SUCCESS : COMMON_PEG_PARSE_RESULT_FAIL,
-            start_pos
-        );
+    common_peg_parse_result operator()(const common_peg_end_parser & /* p */) {
+        if (start_pos >= ctx.input.size()) {
+            at_eof(start_pos);
+            return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos);
+        }
+        return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
     }
 
     common_peg_parse_result operator()(const common_peg_literal_parser & p) {
         auto pos = start_pos;
         for (auto i = 0u; i < p.literal.size(); ++i) {
             if (pos >= ctx.input.size()) {
+                at_eof(start_pos);
                 if (!ctx.is_lenient()) {
                     return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
                 }
@@ -354,6 +372,7 @@ struct leaf_parser_executor {
 
     common_peg_parse_result operator()(const common_peg_token_parser & p) {
         if (start_pos >= ctx.input.size()) {
+            at_eof(start_pos);
             if (!ctx.is_lenient()) {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
             }
@@ -369,12 +388,16 @@ struct leaf_parser_executor {
         while (pos < ctx.input.size() && ctx.tokens[pos] == LLAMA_TOKEN_NULL) {
             ++pos;
         }
+        if (pos >= ctx.input.size()) {
+            at_eof(start_pos); // more bytes of the piece may still arrive
+        }
 
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
     }
 
     common_peg_parse_result operator()(const common_peg_token_not_parser & p) {
         if (start_pos >= ctx.input.size()) {
+            at_eof(start_pos);
             if (!ctx.is_lenient()) {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
             }
@@ -391,15 +414,19 @@ struct leaf_parser_executor {
         while (pos < ctx.input.size() && ctx.tokens[pos] == LLAMA_TOKEN_NULL) {
             ++pos;
         }
+        if (pos >= ctx.input.size()) {
+            at_eof(start_pos); // more bytes of the piece may still arrive
+        }
 
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
     }
 
-    common_peg_parse_result operator()(const common_peg_any_parser & /* p */) const {
+    common_peg_parse_result operator()(const common_peg_any_parser & /* p */) {
         // Parse a single UTF-8 codepoint (not just a single byte)
         auto result = common_parse_utf8_codepoint(ctx.input, start_pos);
 
         if (result.status == utf8_parse_result::INCOMPLETE) {
+            at_eof(start_pos);
             if (!ctx.is_lenient()) {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
             }
@@ -412,7 +439,7 @@ struct leaf_parser_executor {
     }
 
     common_peg_parse_result operator()(const common_peg_space_parser & /* p */) {
-        auto pos = start_pos;
+        auto pos = resume_pos;
         while (pos < ctx.input.size()) {
             auto c = static_cast<unsigned char>(ctx.input[pos]);
             if (std::isspace(c)) {
@@ -422,18 +449,23 @@ struct leaf_parser_executor {
             }
         }
 
+        if (pos >= ctx.input.size()) {
+            at_eof(pos);
+        }
+
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
     }
 
-    common_peg_parse_result operator()(const common_peg_chars_parser & p) const {
-        auto pos = start_pos;
-        int match_count = 0;
+    common_peg_parse_result operator()(const common_peg_chars_parser & p) {
+        auto pos = resume_pos;
+        int match_count = resume_count;
 
         // Try to match up to max_count times (or unlimited if max_count is -1)
         while (p.max_count == -1 || match_count < p.max_count) {
             auto result = common_parse_utf8_codepoint(ctx.input, pos);
 
             if (result.status == utf8_parse_result::INCOMPLETE) {
+                at_eof(pos, match_count);
                 if (match_count >= p.min_count) {
                     // We have enough matches, succeed with what we have
                     return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
@@ -538,7 +570,7 @@ struct leaf_parser_executor {
     }
 
     common_peg_parse_result operator()(const common_peg_string_parser & p) {
-        auto pos = start_pos;
+        auto pos = resume_pos;
 
         // Parse string content (without quotes)
         while (pos < ctx.input.size()) {
@@ -550,7 +582,11 @@ struct leaf_parser_executor {
             }
 
             if (c == '\\') {
+                auto save = pos;
                 auto result = handle_escape_sequence(ctx, start_pos, pos, p.delimiter);
+                if (result.need_more_input()) {
+                    at_eof(save);
+                }
                 if (!result.success()) {
                     return result;
                 }
@@ -558,6 +594,7 @@ struct leaf_parser_executor {
                 auto utf8_result = common_parse_utf8_codepoint(ctx.input, pos);
 
                 if (utf8_result.status == utf8_parse_result::INCOMPLETE) {
+                    at_eof(pos);
                     if (!ctx.is_lenient()) {
                         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
                     }
@@ -573,22 +610,28 @@ struct leaf_parser_executor {
         }
 
         // Reached end without finding closing quote
+        at_eof(pos);
         if (!ctx.is_lenient()) {
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos, pos);
         }
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, pos);
     }
 
-    common_peg_parse_result operator()(const common_peg_until_parser & p) const {
+    // Each position is decided on its own, so a scan stopped by the end of the input resumes where it stopped.
+    common_peg_parse_result operator()(const common_peg_until_parser & p) {
         const auto & matcher = p.matcher;
 
         // Scan input and check for delimiters
-        size_t pos = start_pos;
-        size_t last_valid_pos = start_pos;
+        size_t pos = resume_pos;
+        size_t last_valid_pos = resume_pos;
         std::vector<common_peg_invalid_utf8> invalid_utf8;
 
         while (pos < ctx.input.size()) {
             auto step = matcher.next(ctx.input, ctx.tokens, pos);
+
+            if (step.status == utf8_parse_result::INCOMPLETE) {
+                at_eof(pos);
+            }
 
             if (step.status == utf8_parse_result::INCOMPLETE && ctx.is_lenient()) {
                 // The rest of the sequence may still arrive, return what we have so far
@@ -612,6 +655,10 @@ struct leaf_parser_executor {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos, {}, std::move(invalid_utf8));
             }
 
+            if (match == common_trie::PARTIAL_MATCH) {
+                at_eof(pos);
+            }
+
             if (match == common_trie::PARTIAL_MATCH && !ctx.is_complete()) {
                 // Found a partial match extending to end of input, return everything before it.
                 // On a complete input the delimiter can no longer form, so the bytes belong to the text
@@ -622,6 +669,7 @@ struct leaf_parser_executor {
             last_valid_pos = pos;
         }
 
+        at_eof(last_valid_pos);
         if (last_valid_pos == ctx.input.size() && ctx.is_lenient()) {
             // Reached the end of a partial stream, there might still be more input that we need to consume.
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
@@ -661,7 +709,8 @@ static_assert(std::variant_size_v<common_peg_parser_variant> == 22, "update the 
 
 // A composite parser waiting on the result of a child
 struct parser_frame {
-    const common_peg_parser_variant * parser;
+    common_peg_parser_id              id;
+    const common_peg_parser_variant * parser; // the parser in the arena, looked up again on resume
     size_t start;
     size_t pos;
     size_t index;          // child index for sequences and choices, match count for repetitions, branch for until
@@ -673,6 +722,22 @@ struct parser_frame {
     int    part;           // until only, 0 for the delimiter of the branch and 1 for its rest
     bool   in_branches;    // until only, the content is done
     bool   started;
+};
+
+// Executor state at the first point a parse looked past the end of its input.
+// Nothing before that point depends on input beyond it, so restoring the state and redoing that one step after an append gives the same result as parsing everything again.
+struct common_peg_parse_checkpoint {
+    std::vector<parser_frame>            frames;
+    std::vector<common_peg_ast_id>       nodes;
+    std::vector<common_peg_invalid_utf8> invalid_utf8;
+    size_t                               ast_size = 0;
+
+    // The leaf to call again, or COMMON_PEG_INVALID_PARSER_ID to continue the frame on top of the stack
+    common_peg_parser_id                 leaf        = COMMON_PEG_INVALID_PARSER_ID;
+    size_t                               leaf_start  = 0;
+    size_t                               leaf_resume = 0;
+    int                                  leaf_count  = 0;
+    std::vector<common_peg_invalid_utf8> leaf_invalid_utf8; // what the leaf found before leaf_resume
 };
 
 // Runs parsers with an explicit frame stack instead of recursion.
@@ -688,8 +753,12 @@ struct parser_executor {
     // Result of the most recently finished parser
     parser_step_result last;
 
-    parser_executor(const common_peg_arena & arena, common_peg_parse_context & ctx)
-        : arena(arena), ctx(ctx) {
+    // Receives the state at the first look past the end of the input, when set
+    common_peg_parse_checkpoint * checkpoint = nullptr;
+    bool                          checkpoint_saved = false;
+
+    parser_executor(const common_peg_arena & arena, common_peg_parse_context & ctx, common_peg_parse_checkpoint * checkpoint = nullptr)
+        : arena(arena), ctx(ctx), checkpoint(checkpoint) {
         frames.reserve(64);
     }
 
@@ -698,10 +767,59 @@ struct parser_executor {
             ctx.rule_depth.assign(arena.size(), 0);
         }
         call(id, start);
+        return drain();
+    }
+
+    // Continues a parse from a checkpoint once input has been appended. The caller drops the AST nodes added after it.
+    common_peg_parse_result resume(const common_peg_parse_checkpoint & cp) {
+        frames       = cp.frames;
+        nodes        = cp.nodes;
+        invalid_utf8 = cp.invalid_utf8;
+
+        // the checkpoint may come from a copy of the arena, and the rule counters belong to the parse that made it
+        ctx.rule_depth.assign(arena.size(), 0);
+        for (auto & f : frames) {
+            f.parser = &arena.get(f.id);
+            if (auto rule = std::get_if<common_peg_rule_parser>(f.parser); rule && f.started) {
+                ctx.rule_depth[rule->child]++;
+            }
+        }
+
+        if (cp.leaf != COMMON_PEG_INVALID_PARSER_ID) {
+            resume_leaf(cp);
+        } else {
+            auto & f = frames.back();
+            if (auto rep = std::get_if<common_peg_repetition_parser>(f.parser)) {
+                repeat(f, *rep);
+            } else {
+                until_end(f, *std::get_if<common_peg_until_parser>(f.parser));
+            }
+        }
+        return drain();
+    }
+
+    common_peg_parse_result drain() {
         while (!frames.empty()) {
             step(frames.back());
         }
         return common_peg_parse_result(last.type, last.start, last.end, std::move(nodes), std::move(invalid_utf8));
+    }
+
+    bool wants_checkpoint() const { return checkpoint && !checkpoint_saved; }
+
+    void save_checkpoint(common_peg_parser_id leaf, size_t start, size_t resume, int count) {
+        checkpoint_saved = true;
+
+        auto & cp = *checkpoint;
+        cp.frames       = frames;
+        cp.nodes        = nodes;
+        cp.invalid_utf8 = invalid_utf8;
+        cp.ast_size     = ctx.ast.size();
+        cp.leaf         = leaf;
+        cp.leaf_start   = start;
+        cp.leaf_resume  = resume;
+        cp.leaf_count   = count;
+        cp.leaf_invalid_utf8.clear();
     }
 
     std::string debug_indent() const { return std::string(frames.size() * 2, ' '); }
@@ -730,23 +848,23 @@ struct parser_executor {
         return result;
     }
 
-    void push_frame(const common_peg_parser_variant * parser, size_t pos) {
-        frames.push_back({ parser, pos, pos, 0, nodes.size(), invalid_utf8.size(), 0, 0, pos, 0, false, false });
+    void push_frame(common_peg_parser_id id, const common_peg_parser_variant * parser, size_t pos) {
+        frames.push_back({ id, parser, pos, pos, 0, nodes.size(), invalid_utf8.size(), 0, 0, pos, 0, false, false });
     }
 
     // Starts parser id at pos. A wrapper that only delegates is replaced by its child, a leaf finishes at once, and the rest push a frame for the run loop to step.
     void call(common_peg_parser_id id, size_t pos) {
-        const common_peg_parser_variant * parser = &arena.get(id);
         for (;;) {
+            const common_peg_parser_variant * parser = &arena.get(id);
             switch (parser->index()) {
                 case parser_index<common_peg_schema_parser>:
-                    parser = &arena.get(std::get_if<common_peg_schema_parser>(parser)->child);
+                    id = std::get_if<common_peg_schema_parser>(parser)->child;
                     continue;
                 case parser_index<common_peg_gbnf_parser>:
-                    parser = &arena.get(std::get_if<common_peg_gbnf_parser>(parser)->child);
+                    id = std::get_if<common_peg_gbnf_parser>(parser)->child;
                     continue;
                 case parser_index<common_peg_ref_parser>:
-                    parser = &arena.get(arena.get_rule(std::get_if<common_peg_ref_parser>(parser)->name));
+                    id = arena.get_rule(std::get_if<common_peg_ref_parser>(parser)->name);
                     continue;
                 case parser_index<common_peg_sequence_parser>:
                 case parser_index<common_peg_choice_parser>:
@@ -756,45 +874,90 @@ struct parser_executor {
                 case parser_index<common_peg_atomic_parser>:
                 case parser_index<common_peg_rule_parser>:
                 case parser_index<common_peg_tag_parser>:
-                    return push_frame(parser, pos);
+                    return push_frame(id, parser, pos);
                 case parser_index<common_peg_until_parser>:
                     if (std::get_if<common_peg_until_parser>(parser)->include) {
-                        return push_frame(parser, pos);
+                        return push_frame(id, parser, pos);
                     }
-                    return leaf(*std::get_if<common_peg_until_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_until_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_epsilon_parser>:
-                    return leaf(*std::get_if<common_peg_epsilon_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_epsilon_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_start_parser>:
-                    return leaf(*std::get_if<common_peg_start_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_start_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_end_parser>:
-                    return leaf(*std::get_if<common_peg_end_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_end_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_literal_parser>:
-                    return leaf(*std::get_if<common_peg_literal_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_literal_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_token_parser>:
-                    return leaf(*std::get_if<common_peg_token_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_token_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_token_not_parser>:
-                    return leaf(*std::get_if<common_peg_token_not_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_token_not_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_any_parser>:
-                    return leaf(*std::get_if<common_peg_any_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_any_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_space_parser>:
-                    return leaf(*std::get_if<common_peg_space_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_space_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_chars_parser>:
-                    return leaf(*std::get_if<common_peg_chars_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_chars_parser>(parser), pos, pos, 0, nullptr);
                 case parser_index<common_peg_string_parser>:
-                    return leaf(*std::get_if<common_peg_string_parser>(parser), pos);
+                    return run_leaf(id, *std::get_if<common_peg_string_parser>(parser), pos, pos, 0, nullptr);
                 default:
                     GGML_ABORT("unknown parser type");
             }
         }
     }
 
+    // Runs a leaf to completion. A scanning leaf resumed from a checkpoint starts at resume with count matches and the invalid UTF-8 it found before then.
     template <typename T>
-    void leaf(const T & p, size_t pos) {
-        auto result = leaf_parser_executor{ctx, pos}(p);
+    void run_leaf(common_peg_parser_id id, const T & p, size_t start, size_t resume, int count,
+                  const std::vector<common_peg_invalid_utf8> * resumed_invalid_utf8) {
+        leaf_parser_executor exec{ctx, start, resume, count};
+        auto result = exec(p);
+
+        if (exec.eof_pos != std::string::npos && wants_checkpoint()) {
+            save_checkpoint(id, start, exec.eof_pos, exec.eof_count);
+            if (resumed_invalid_utf8) {
+                checkpoint->leaf_invalid_utf8 = *resumed_invalid_utf8;
+            }
+            checkpoint->leaf_invalid_utf8.insert(checkpoint->leaf_invalid_utf8.end(), result.invalid_utf8.begin(), result.invalid_utf8.end());
+        }
+
         if (!result.fail()) {
+            if (resumed_invalid_utf8) {
+                invalid_utf8.insert(invalid_utf8.end(), resumed_invalid_utf8->begin(), resumed_invalid_utf8->end());
+            }
             invalid_utf8.insert(invalid_utf8.end(), result.invalid_utf8.begin(), result.invalid_utf8.end());
         }
         last = { result.type, result.start, result.end };
+    }
+
+    void resume_leaf(const common_peg_parse_checkpoint & cp) {
+        const common_peg_parser_variant * parser = &arena.get(cp.leaf);
+        switch (parser->index()) {
+            case parser_index<common_peg_epsilon_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_epsilon_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_start_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_start_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_end_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_end_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_literal_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_literal_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_token_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_token_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_token_not_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_token_not_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_any_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_any_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_space_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_space_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_chars_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_chars_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_string_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_string_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            case parser_index<common_peg_until_parser>:
+                return run_leaf(cp.leaf, *std::get_if<common_peg_until_parser>(parser), cp.leaf_start, cp.leaf_resume, cp.leaf_count, &cp.leaf_invalid_utf8);
+            default:
+                GGML_ABORT("not a leaf parser");
+        }
     }
 
     void step(parser_frame & f) {
@@ -949,11 +1112,19 @@ struct parser_executor {
             f.started = true;
         }
 
+        repeat(f, p);
+    }
+
+    // Top of the repetition loop, tries the child once more
+    void repeat(parser_frame & f, const common_peg_repetition_parser & p) {
         if (p.max_count != -1 && f.index >= static_cast<size_t>(p.max_count)) {
             return finish(f, p);
         }
 
         if (f.pos >= ctx.input.size()) {
+            if (wants_checkpoint()) {
+                save_checkpoint(COMMON_PEG_INVALID_PARSER_ID, 0, 0, 0);
+            }
             if (ctx.is_debug()) {
                 fprintf(stderr, "%sREPEAT: at end of input, count=%zu\n", debug_indent().c_str(), f.index);
             }
@@ -1068,7 +1239,15 @@ struct parser_executor {
             return ret(COMMON_PEG_PARSE_RESULT_SUCCESS, f.start, f.end);
         }
 
+        until_end(f, p);
+    }
+
+    // No branch followed the content
+    void until_end(parser_frame & f, const common_peg_until_parser & p) {
         if (p.optional && f.pos == ctx.input.size()) {
+            if (wants_checkpoint()) {
+                save_checkpoint(COMMON_PEG_INVALID_PARSER_ID, 0, 0, 0);
+            }
             auto type = ctx.is_lenient() ? COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT : COMMON_PEG_PARSE_RESULT_SUCCESS;
             return ret(type, f.start, f.pos);
         }
@@ -1158,6 +1337,131 @@ common_peg_parse_result common_peg_arena::parse(common_peg_parser_id id, common_
     return exec.run(id, start);
 }
 
+void common_peg_ast_arena::rebase(std::string_view input) {
+    for (auto & node : nodes_) {
+        node.text = node.start < input.size() ? input.substr(node.start, node.end - node.start) : std::string_view();
+    }
+}
+
+common_peg_incremental_parse::common_peg_incremental_parse(common_peg_parse_flags flags)
+    : ctx_(flags | COMMON_PEG_PARSE_FLAG_LENIENT) {}
+
+common_peg_incremental_parse::~common_peg_incremental_parse() = default;
+
+common_peg_incremental_parse::common_peg_incremental_parse(const common_peg_incremental_parse & other)
+    : ctx_(other.ctx_),
+      result_(other.result_),
+      started_(other.started_),
+      finished_(other.finished_),
+      checkpoint_(other.checkpoint_ ? std::make_unique<common_peg_parse_checkpoint>(*other.checkpoint_) : nullptr) {
+    ctx_.ast.rebase(ctx_.input);
+}
+
+common_peg_incremental_parse::common_peg_incremental_parse(common_peg_incremental_parse && other) noexcept
+    : ctx_(std::move(other.ctx_)),
+      result_(std::move(other.result_)),
+      started_(other.started_),
+      finished_(other.finished_),
+      checkpoint_(std::move(other.checkpoint_)),
+      next_checkpoint_(std::move(other.next_checkpoint_)) {
+    // a short input lives inside the string object, so moving it moves the buffer
+    ctx_.ast.rebase(ctx_.input);
+}
+
+common_peg_incremental_parse & common_peg_incremental_parse::operator=(const common_peg_incremental_parse & other) {
+    if (this != &other) {
+        *this = common_peg_incremental_parse(other);
+    }
+    return *this;
+}
+
+common_peg_incremental_parse & common_peg_incremental_parse::operator=(common_peg_incremental_parse && other) noexcept {
+    ctx_             = std::move(other.ctx_);
+    result_          = std::move(other.result_);
+    started_         = other.started_;
+    finished_        = other.finished_;
+    checkpoint_      = std::move(other.checkpoint_);
+    next_checkpoint_ = std::move(other.next_checkpoint_);
+    ctx_.ast.rebase(ctx_.input);
+    return *this;
+}
+
+const common_peg_parse_result & common_peg_incremental_parse::append(const common_peg_arena & arena, const std::string & text,
+                                                                    const std::vector<llama_token> & tokens) {
+    GGML_ASSERT(!finished_ && "append() after finish()");
+    GGML_ASSERT((tokens.empty() || tokens.size() == text.size()) && "one token entry per byte of text");
+    if (arena.root() == COMMON_PEG_INVALID_PARSER_ID) {
+        throw std::runtime_error("No root parser set");
+    }
+
+    const char * data = ctx_.input.data();
+    ctx_.input += text;
+    if (tokens.empty()) {
+        ctx_.tokens.resize(ctx_.input.size(), LLAMA_TOKEN_NULL);
+    } else {
+        ctx_.tokens.insert(ctx_.tokens.end(), tokens.begin(), tokens.end());
+    }
+
+    if (started_ && !checkpoint_) {
+        // The parse never looked past the end of its input, so nothing appended can change it
+        if (ctx_.input.data() != data) {
+            ctx_.ast.rebase(ctx_.input);
+        }
+        return result_;
+    }
+
+    if (!next_checkpoint_) {
+        next_checkpoint_ = std::make_unique<common_peg_parse_checkpoint>();
+    }
+    parser_executor exec(arena, ctx_, next_checkpoint_.get());
+
+    if (started_) {
+        ctx_.ast.truncate(checkpoint_->ast_size);
+        if (ctx_.input.data() != data) {
+            ctx_.ast.rebase(ctx_.input);
+        }
+        result_ = exec.resume(*checkpoint_);
+    } else {
+        started_ = true;
+        ctx_.rule_depth.assign(arena.size(), 0);
+        result_ = exec.run(arena.root(), 0);
+    }
+
+    if (exec.checkpoint_saved) {
+        std::swap(checkpoint_, next_checkpoint_);
+    } else {
+        checkpoint_.reset();
+    }
+    return result_;
+}
+
+const common_peg_parse_result & common_peg_incremental_parse::finish(const common_peg_arena & arena) {
+    GGML_ASSERT(!finished_ && "finish() called twice");
+    if (arena.root() == COMMON_PEG_INVALID_PARSER_ID) {
+        throw std::runtime_error("No root parser set");
+    }
+    finished_ = true;
+
+    // The flag only changes what parsers do at the end of the input, which is after the checkpoint, so the parse can still resume from it
+    ctx_.flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+
+    if (started_ && !checkpoint_) {
+        return result_;
+    }
+
+    parser_executor exec(arena, ctx_);
+    if (started_) {
+        ctx_.ast.truncate(checkpoint_->ast_size);
+        result_ = exec.resume(*checkpoint_);
+    } else {
+        started_ = true;
+        ctx_.rule_depth.assign(arena.size(), 0);
+        result_ = exec.run(arena.root(), 0);
+    }
+    checkpoint_.reset();
+    return result_;
+}
+
 common_peg_parser_id common_peg_arena::resolve_ref(common_peg_parser_id id) {
     const auto & parser = parsers_.at(id);
     if (auto ref = std::get_if<common_peg_ref_parser>(&parser)) {
@@ -1166,7 +1470,7 @@ common_peg_parser_id common_peg_arena::resolve_ref(common_peg_parser_id id) {
     return id;
 }
 
-static void bfs_node(common_peg_ast_arena &arena, std::ostringstream & oss, const common_peg_ast_node & node, int indent) {
+static void bfs_node(const common_peg_ast_arena & arena, std::ostringstream & oss, const common_peg_ast_node & node, int indent) {
     for (int i = 0; i < indent; i++) {
         oss << "  ";
     }
@@ -1183,7 +1487,7 @@ static void bfs_node(common_peg_ast_arena &arena, std::ostringstream & oss, cons
     }
 }
 
-std::string common_peg_ast_arena::dump() {
+std::string common_peg_ast_arena::dump() const {
     std::ostringstream oss;
     for (auto & node : nodes_) {
         bfs_node(*this, oss, node, 0);

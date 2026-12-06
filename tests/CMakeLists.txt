@@ -323,6 +323,7 @@ llama_build_and_test(
     peg-parser/simple-tokenize.cpp
     peg-parser/test-basic.cpp
     peg-parser/test-gbnf-generation.cpp
+    peg-parser/test-incremental.cpp
     peg-parser/test-json-parser.cpp
     peg-parser/test-python-dict-parser.cpp
     peg-parser/test-unicode.cpp
