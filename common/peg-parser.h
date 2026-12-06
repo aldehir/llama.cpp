@@ -130,10 +130,16 @@ class common_peg_ast_arena {
 
     void clear() { nodes_.clear(); }
 
+    // Drops the nodes added after the first n
+    void truncate(size_t n) { nodes_.erase(nodes_.begin() + n, nodes_.end()); }
+
+    // Points the text of every node into input, after the input moved to another buffer
+    void rebase(std::string_view input);
+
     void visit(common_peg_ast_id id, const common_peg_ast_visitor & visitor) const;
     void visit(const common_peg_parse_result & result, const common_peg_ast_visitor & visitor) const;
 
-    std::string dump();
+    std::string dump() const;
 };
 
 struct common_peg_parse_result {
@@ -211,17 +217,16 @@ struct common_peg_parse_context {
     common_peg_parse_flags flags;
     common_peg_ast_arena ast;
 
-    int parse_depth;
     std::vector<int> rule_depth; // index: rule child id
 
     common_peg_parse_context(common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : flags(flags), parse_depth(0) {}
+        : flags(flags) {}
 
     common_peg_parse_context(const std::string & input, common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : input(input), flags(flags), parse_depth(0) {}
+        : input(input), flags(flags) {}
 
     common_peg_parse_context(std::string input, std::vector<llama_token> tokens, common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : input(std::move(input)), tokens(std::move(tokens)), flags(flags), parse_depth(0) {
+        : input(std::move(input)), tokens(std::move(tokens)), flags(flags) {
         GGML_ASSERT(this->tokens.empty() || this->tokens.size() == this->input.size());
     }
 
@@ -620,6 +625,45 @@ class common_peg_parser_builder {
     void set_root(const common_peg_parser & p);
 
     common_peg_arena build();
+};
+
+struct common_peg_parse_checkpoint;
+
+// Parses input that arrives in pieces, such as a response streamed token by token.
+// Parsing is lenient. Each append resumes from the first point where the previous parse looked past the end of its input, instead of parsing everything again.
+class common_peg_incremental_parse {
+  public:
+    explicit common_peg_incremental_parse(common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE);
+    ~common_peg_incremental_parse();
+
+    common_peg_incremental_parse(const common_peg_incremental_parse & other);
+    common_peg_incremental_parse(common_peg_incremental_parse && other) noexcept;
+    common_peg_incremental_parse & operator=(const common_peg_incremental_parse & other);
+    common_peg_incremental_parse & operator=(common_peg_incremental_parse && other) noexcept;
+
+    // Appends to the input and parses it from the root of arena, which must be the same on every call.
+    // The result is that of a lenient parse of all input so far.
+    // tokens follows the layout of common_peg_parse_context::tokens for text, or is empty when the text has no tokens.
+    const common_peg_parse_result & append(const common_peg_arena & arena, const std::string & text,
+                                           const std::vector<llama_token> & tokens = {});
+
+    // Parses the input as complete. Nothing can be appended after.
+    const common_peg_parse_result & finish(const common_peg_arena & arena);
+
+    const common_peg_parse_context & context() const { return ctx_; }
+    const common_peg_parse_result &  result()  const { return result_; }
+
+  private:
+    common_peg_parse_context ctx_;
+    common_peg_parse_result  result_;
+    bool                     started_  = false;
+    bool                     finished_ = false;
+
+    // Where the next append resumes, null once the result no longer depends on more input
+    std::unique_ptr<common_peg_parse_checkpoint> checkpoint_;
+
+    // The checkpoint being written while the current one is replayed
+    std::unique_ptr<common_peg_parse_checkpoint> next_checkpoint_;
 };
 
 // Helper function for building parsers
