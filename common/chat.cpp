@@ -2000,10 +2000,39 @@ common_chat_msg common_chat_parse(const common_chat_input &         input,
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
+static common_peg_parse_flags chat_peg_parse_flags(bool is_partial, const common_chat_parser_params & params) {
+    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    if (!is_partial) {
+        flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+    }
+    if (params.debug) {
+        flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
+    }
+    return flags;
+}
+
+static common_chat_msg common_chat_peg_parse_ctx(const common_peg_arena &          src_parser,
+                                                 common_peg_parse_context &        ctx,
+                                                 bool                              is_partial,
+                                                 const common_chat_parser_params & params);
+
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
                                       const common_chat_parser_params & params) {
+    common_chat_input effective_input = input;
+    effective_input.prepend(params.generation_prompt);
+
+    //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.text.c_str());
+
+    common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), chat_peg_parse_flags(is_partial, params));
+    return common_chat_peg_parse_ctx(src_parser, ctx, is_partial, params);
+}
+
+static common_chat_msg common_chat_peg_parse_ctx(const common_peg_arena &          src_parser,
+                                                 common_peg_parse_context &        ctx,
+                                                 bool                              is_partial,
+                                                 const common_chat_parser_params & params) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
@@ -2013,20 +2042,6 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         LOG_DBG("No parser definition detected, assuming pure content parser.");
     }
 
-    common_chat_input effective_input = input;
-    effective_input.prepend(params.generation_prompt);
-
-    //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.text.c_str());
-
-    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
-    if (!is_partial) {
-        flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
-    }
-    if (params.debug) {
-        flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
-    }
-
-    common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
     auto result = parser.parse(ctx);
 
     if (result.fail()) {
@@ -2148,10 +2163,25 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
 }
 
+common_chat_msg common_chat_session::parse_appended(bool is_partial) {
+    if (!parse_primed) {
+        parse_primed          = true;
+        parse_ctx.incremental = true;
+        parse_ctx.append(parser_params.generation_prompt.text, parser_params.generation_prompt.tokens);
+    }
+    if (parse_fed < input.size()) {
+        auto fresh = input.substr(parse_fed);
+        parse_ctx.append(fresh.text, fresh.tokens);
+        parse_fed = input.size();
+    }
+    parse_ctx.flags = chat_peg_parse_flags(is_partial, parser_params);
+    return common_chat_peg_parse_ctx(parser_params.parser, parse_ctx, is_partial, parser_params);
+}
+
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto msg = common_chat_parse(input, true, parser_params);
+    auto msg = parse_appended(true);
     if (!msg.empty()) {
         result = std::move(msg);
     }
@@ -2162,7 +2192,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto msg = common_chat_parse(input, false, parser_params);
+    auto msg = parse_appended(false);
     if (!msg.empty()) {
         result = std::move(msg);
     }

@@ -130,6 +130,9 @@ class common_peg_ast_arena {
 
     void clear() { nodes_.clear(); }
 
+    // Point the text of every node at input again, after the input buffer moved
+    void rebase(const std::string & input);
+
     void visit(common_peg_ast_id id, const common_peg_ast_visitor & visitor) const;
     void visit(const common_peg_parse_result & result, const common_peg_ast_visitor & visitor) const;
 
@@ -205,11 +208,47 @@ struct common_peg_tokens {
     llama_token token_id(const std::string & text) const;
 };
 
+struct common_peg_memo_entry {
+    common_peg_parse_result result;
+    uint64_t                generation; // COMMON_PEG_MEMO_PERMANENT, or the only parse it is valid for
+};
+
+// Where a scanning leaf stopped at the end of the input
+struct common_peg_scan_state {
+    size_t                               pos   = 0;
+    int                                  count = 0;
+    std::vector<common_peg_invalid_utf8> invalid_utf8;
+};
+
+constexpr uint64_t COMMON_PEG_MEMO_PERMANENT = 0;
+
+// Packrat table of a context that is parsed again each time its input grows.
+// A result that did not look at the end of the input stays valid after an append.
+struct common_peg_memo {
+    uint64_t                                            generation = 0;
+    std::unordered_map<uint64_t, common_peg_memo_entry> results;
+    std::unordered_map<uint64_t, common_peg_scan_state> scans;
+    const char *                                        text_base = nullptr;
+
+    static uint64_t key(common_peg_parser_id id, size_t pos) { return ((uint64_t) id << 40) | (uint64_t) pos; }
+};
+
 struct common_peg_parse_context {
     std::string input;               // [h,   e,  l,  l,  o,  _,  w,  o,  r,  l,  d]
     std::vector<llama_token> tokens; // [id, -1, -1, -1, -1, id, -1, -1, -1, -1, -1]
     common_peg_parse_flags flags;
     common_peg_ast_arena ast;
+
+    // Set to keep results between parses of an input that only grows, see append()
+    bool            incremental = false;
+    common_peg_memo memo;
+    bool            touched_end = false; // the parser running now looked at the end of the input
+
+    void append(const std::string & text, const std::vector<llama_token> & text_tokens) {
+        input += text;
+        tokens.insert(tokens.end(), text_tokens.begin(), text_tokens.end());
+        GGML_ASSERT(tokens.size() == input.size());
+    }
 
     int parse_depth;
     std::vector<int> rule_depth; // index: rule child id
