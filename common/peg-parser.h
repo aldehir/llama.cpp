@@ -211,17 +211,16 @@ struct common_peg_parse_context {
     common_peg_parse_flags flags;
     common_peg_ast_arena ast;
 
-    int parse_depth;
     std::vector<int> rule_depth; // index: rule child id
 
     common_peg_parse_context(common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : flags(flags), parse_depth(0) {}
+        : flags(flags) {}
 
     common_peg_parse_context(const std::string & input, common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : input(input), flags(flags), parse_depth(0) {}
+        : input(input), flags(flags) {}
 
     common_peg_parse_context(std::string input, std::vector<llama_token> tokens, common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : input(std::move(input)), tokens(std::move(tokens)), flags(flags), parse_depth(0) {
+        : input(std::move(input)), tokens(std::move(tokens)), flags(flags) {
         GGML_ASSERT(this->tokens.empty() || this->tokens.size() == this->input.size());
     }
 
