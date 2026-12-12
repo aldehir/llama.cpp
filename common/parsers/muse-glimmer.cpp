@@ -12,7 +12,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = "<|start|>assistant";
+    data.generation_prompt = common_chat_prompt("<|start|>assistant");
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
@@ -41,7 +41,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;

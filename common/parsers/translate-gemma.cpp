@@ -53,11 +53,11 @@ common_chat_params common_chat_params_init_translate_gemma(
         common_chat_prompt gen;
         gen.append("<start_of_turn>model\n");
         gen.append(inputs.continue_msg.render_content(), COMMON_CHAT_MARK_INPUT);
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        return p.literal(data.generation_prompt) << p.content(p.rest());
+        return p.literal(data.generation_prompt.str()) << p.content(p.rest());
     });
 
     return data;

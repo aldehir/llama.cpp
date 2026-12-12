@@ -102,7 +102,7 @@ common_chat_params common_chat_params_init_apertus_1_5(
             gen.append(message.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
     const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty() &&

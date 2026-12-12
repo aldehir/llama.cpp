@@ -72,7 +72,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
             gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {

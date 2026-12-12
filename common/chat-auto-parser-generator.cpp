@@ -34,13 +34,13 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     // Create the result structure
     common_chat_params data;
     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
+    const std::string generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
+    data.generation_prompt.append(generation_prompt);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = autoparser.preserved_tokens;
     data.additional_stops.insert(data.additional_stops.end(),
         autoparser.additional_stops.begin(), autoparser.additional_stops.end());
 
-    std::string parser_generation_prompt = data.generation_prompt;
 
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.continue_msg.empty()) {
         // Build up generation prompt manually
@@ -48,24 +48,24 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
 
         common_chat_prompt gen;
         if (!autoparser.reasoning.start.empty()) {
-            gen.append(data.generation_prompt.substr(0, data.generation_prompt.find(autoparser.reasoning.start)));
+            gen.append(generation_prompt.substr(0, generation_prompt.find(autoparser.reasoning.start)));
             gen.append(autoparser.reasoning.start);
             gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
                 gen.append(autoparser.reasoning.end);
             }
         } else {
-            gen.append(data.generation_prompt);
+            gen.append(generation_prompt);
         }
 
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
             gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
-    data.parser = autoparser.build_parser(inputs, parser_generation_prompt);
+    data.parser = autoparser.build_parser(inputs, generation_prompt);
 
     // Build grammar if tools are present
     bool has_tools =

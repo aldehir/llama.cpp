@@ -297,6 +297,9 @@ struct common_params_sampling {
     // Only applied when the grammar is of output-format or tool-calls type.
     std::string generation_prompt;
 
+    // tokens of generation_prompt, when empty the text is tokenized
+    std::vector<llama_token> generation_prompt_tokens;
+
     // reasoning budget sampler parameters
     // these are populated by the server/CLI based on chat template params
     int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget

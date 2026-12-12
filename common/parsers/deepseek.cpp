@@ -182,7 +182,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
             }
         }
 
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
     bool require_tools   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;

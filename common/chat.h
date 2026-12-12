@@ -336,7 +336,7 @@ struct common_chat_params {
     common_chat_prompt                  prompt;
     std::string                         grammar;
     bool                                grammar_lazy         = false;
-    std::string                         generation_prompt;
+    common_chat_prompt                  generation_prompt;
     bool                                supports_thinking    = false;
     std::string                         thinking_start_tag;  // e.g., "<think>"
     std::vector<std::string>            thinking_end_tags;   // e.g., "</think>"
@@ -346,9 +346,9 @@ struct common_chat_params {
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
 
-    // set the generation prompt to the continued assistant message and append it to the prompt
-    // the reasoning and content of the message are parts marked with COMMON_CHAT_MARK_INPUT
-    void set_continuation(const common_chat_prompt & continuation);
+    // set the generation prompt and append it to the prompt, which must not already end with one
+    // parts from the request (e.g. a continued message) keep their COMMON_CHAT_MARK_INPUT
+    void set_generation_prompt(const common_chat_prompt & gen);
 };
 
 struct common_chat_input {
@@ -374,7 +374,7 @@ struct common_chat_input {
     common_chat_input substr(size_t pos, size_t n = std::string::npos) const;
 };
 
-common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text);
+common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text, bool parse_special = true);
 
 // per-message parsing syntax
 // should be derived from common_chat_params
@@ -386,7 +386,7 @@ struct common_chat_parser_params {
     common_chat_parser_params() = default;
     common_chat_parser_params(const common_chat_params & chat_params) {
         format  = chat_params.format;
-        generation_prompt = common_chat_input(chat_params.generation_prompt);
+        generation_prompt = common_chat_input(chat_params.generation_prompt.str());
     }
 };
 
@@ -437,8 +437,12 @@ struct common_chat_session_params {
 
     std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
 
+    // parse special tokens in the user input parts of the generation prompt (e.g. a continued message)
+    // must match how the prompt is tokenized
+    bool input_special = true;
+
     // tokenize the generation prompt when there is no vocab for testing
-    std::function<common_chat_input(const std::string &)> tokenize;
+    std::function<common_chat_input(const std::string & text, bool parse_special)> tokenize;
 };
 
 class common_chat_session {
@@ -480,6 +484,7 @@ class common_chat_session {
     std::set<llama_token>               preserved_tokens;
     std::vector<std::string>            stops;
     std::string                         generation_prompt_text;
+    std::vector<llama_token>            generation_prompt_tokens;
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
     std::string                         media_marker_text;

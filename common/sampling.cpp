@@ -288,8 +288,8 @@ struct common_sampler * common_sampler_init(
     }
 
     // Compute prefill tokens from the generation prompt
-    std::vector<llama_token> prefill_tokens;
-    if (!params.generation_prompt.empty()) {
+    std::vector<llama_token> prefill_tokens = params.generation_prompt_tokens;
+    if (prefill_tokens.empty() && !params.generation_prompt.empty()) {
         GGML_ASSERT(vocab != nullptr);
         auto tokens = common_tokenize(vocab, params.generation_prompt, false, true);
         for (size_t i = 0; i < tokens.size(); i++) {

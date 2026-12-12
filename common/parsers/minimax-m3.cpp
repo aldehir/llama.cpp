@@ -41,7 +41,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    const std::string GEN_PROMPT = data.generation_prompt;
+    const std::string GEN_PROMPT = data.generation_prompt.str();
 
     using mm3 = common_chat_peg_minimax_m3_mapper;
 
@@ -56,7 +56,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
             gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {

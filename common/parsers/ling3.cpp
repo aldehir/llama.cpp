@@ -61,7 +61,7 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &   
             gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.set_continuation(gen);
+        data.set_generation_prompt(gen);
     }
 
     // The generation prompt pre-opens the think block when thinking is on, so
@@ -72,8 +72,9 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &   
     if (inputs.has_continuation()) {
         think_open = inputs.continue_final_message != COMMON_CHAT_CONTINUATION_CONTENT;
     } else {
-        auto last_open  = data.generation_prompt.rfind(THINK_START);
-        auto last_close = data.generation_prompt.rfind(THINK_END);
+        const std::string gen = data.generation_prompt.str();
+        auto last_open  = gen.rfind(THINK_START);
+        auto last_close = gen.rfind(THINK_END);
         think_open      = last_open != std::string::npos &&
                      (last_close == std::string::npos || last_open > last_close);
     }
