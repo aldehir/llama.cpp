@@ -36,12 +36,15 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
+        common_chat_prompt gen;
+        gen.append("<|start|>assistant to=self<|message|>");
+        gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
+            gen.append("<|eom|><|start|>assistant to=user<|message|>");
+            gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_continuation(gen);
     }
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;

@@ -9690,6 +9690,87 @@ static void test_prompt_parts() {
     assert_equals(false, prompt.parts[0].is_input());
 }
 
+static void test_continuation_parts() {
+    LOG_DBG("%s\n", __func__);
+    struct test_case {
+        const char * tmpl;
+        const char * reasoning; // the text the template puts between the reasoning and the content
+    };
+    const test_case cases[] = {
+        { "models/templates/Qwen4-35B-A3B.jinja",        "</think>"   },
+        { "models/templates/Qwen3.5-4B.jinja",           "</think>"   },
+        { "models/templates/openai-gpt-oss-120b.jinja",  "<|end|>"    },
+        { "models/templates/google-gemma-4-31B-it.jinja", "<channel|>" },
+        { "models/templates/LFM3.jinja",                 "</think>"   },
+    };
+
+    for (const auto & tc : cases) {
+        auto tmpls = read_templates(tc.tmpl);
+
+        common_chat_msg user;
+        user.role    = "user";
+        user.content = "hi";
+
+        common_chat_msg assistant;
+        assistant.role              = "assistant";
+        assistant.reasoning_content = tc.reasoning;
+        assistant.content           = "Sure";
+
+        common_chat_templates_inputs inputs;
+        inputs.messages               = { user, assistant };
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+
+        // the reasoning and the content are input, the template text around them is not
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        const auto & parts = params.prompt.parts;
+        assert_equals(true, parts.size() >= 4);
+        const size_t n = parts.size();
+        assert_equals(false, parts[n - 4].is_input());
+        assert_equals(std::string(tc.reasoning), parts[n - 3].text);
+        assert_equals(true, parts[n - 3].is_input());
+        assert_equals(false, parts[n - 2].is_input());
+        assert_equals(assistant.content, parts[n - 1].text);
+        assert_equals(true, parts[n - 1].is_input());
+        assert_equals(true, string_ends_with(params.prompt.str(), params.generation_prompt));
+
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_REASONING;
+        params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(std::string(tc.reasoning), params.prompt.parts.back().text);
+        assert_equals(true, params.prompt.parts.back().is_input());
+    }
+
+    // template with no dedicated parser
+    {
+        const std::string tmpl_src =
+            "{{ bos_token }}"
+            "{%- for message in messages -%}"
+            "{{ '<|' + message.role + '|>' + message.content + '<|end|>\n' }}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{ '<|assistant|>' }}{%- endif -%}";
+        auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src, "<s>", "</s>");
+
+        common_chat_msg user;
+        user.role    = "user";
+        user.content = "hi";
+
+        common_chat_msg assistant;
+        assistant.role    = "assistant";
+        assistant.content = "<|end|>\n<|assistant|>";
+
+        common_chat_templates_inputs inputs;
+        inputs.messages               = { user, assistant };
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+
+        auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(assistant.content, prompt.parts.back().text);
+        assert_equals(true, prompt.parts.back().is_input());
+        assert_equals(std::string("<|end|>\n<|assistant|>"), prompt.parts[prompt.parts.size() - 2].text);
+        assert_equals(false, prompt.parts[prompt.parts.size() - 2].is_input());
+    }
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -10161,6 +10242,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
+        test_continuation_parts();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();

@@ -89,18 +89,20 @@ common_chat_params common_chat_params_init_apertus_1_5(
     if (inputs.has_continuation()) {
         const auto & message = inputs.continue_msg;
 
-        data.generation_prompt = ASSISTANT_START;
+        common_chat_prompt gen;
+        gen.append(ASSISTANT_START);
         if (!message.reasoning_content.empty()) {
-            data.generation_prompt += INNER_START + message.reasoning_content;
+            gen.append(INNER_START);
+            gen.append(message.reasoning_content, COMMON_CHAT_MARK_INPUT);
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += INNER_END;
+                gen.append(INNER_END);
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += message.render_content();
+            gen.append(message.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_continuation(gen);
     }
 
     const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty() &&
