@@ -345,6 +345,10 @@ struct common_chat_params {
     std::vector<std::string>            additional_stops;
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
+
+    // set the generation prompt to the continued assistant message and append it to the prompt
+    // the reasoning and content of the message are parts marked with COMMON_CHAT_MARK_INPUT
+    void set_continuation(const common_chat_prompt & continuation);
 };
 
 struct common_chat_input {

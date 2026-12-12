@@ -104,18 +104,20 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt.clear();
+        common_chat_prompt gen;
         if (!msg.reasoning_content.empty()) {
-            data.generation_prompt = HEADER + THINK + msg.reasoning_content;
+            gen.append(HEADER + THINK);
+            gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            if (!data.generation_prompt.empty()) {
-                data.generation_prompt += END;
+            if (!gen.parts.empty()) {
+                gen.append(END);
             }
-            data.generation_prompt += HEADER + TEXT + msg.render_content();
+            gen.append(HEADER + TEXT);
+            gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_continuation(gen);
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();

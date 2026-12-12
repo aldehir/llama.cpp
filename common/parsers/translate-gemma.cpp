@@ -50,8 +50,10 @@ common_chat_params common_chat_params_init_translate_gemma(
     data.supports_thinking = false;
 
     if (inputs.has_continuation()) {
-        data.generation_prompt = "<start_of_turn>model\n" + inputs.continue_msg.render_content();
-        data.prompt.append(data.generation_prompt);
+        common_chat_prompt gen;
+        gen.append("<start_of_turn>model\n");
+        gen.append(inputs.continue_msg.render_content(), COMMON_CHAT_MARK_INPUT);
+        data.set_continuation(gen);
     }
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {

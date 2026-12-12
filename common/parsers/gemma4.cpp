@@ -319,13 +319,16 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = string_ends_with(data.prompt.str(), "<turn|>\n") ? "<|turn>model\n" : "";
-        data.generation_prompt += "<|channel>thought\n" + msg.reasoning_content;
+        common_chat_prompt gen;
+        gen.append(string_ends_with(data.prompt.str(), "<turn|>\n") ? "<|turn>model\n" : "");
+        gen.append("<|channel>thought\n");
+        gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<channel|>" + msg.render_content();
+            gen.append("<channel|>");
+            gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_continuation(gen);
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();

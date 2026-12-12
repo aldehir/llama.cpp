@@ -17,8 +17,10 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
-        data.generation_prompt = "<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n" + msg.render_content();
-        data.prompt.append(data.generation_prompt);
+        common_chat_prompt gen;
+        gen.append("<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n");
+        gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
+        data.set_continuation(gen);
     }
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {

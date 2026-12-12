@@ -46,19 +46,23 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
         // Build up generation prompt manually
         const auto & msg = inputs.continue_msg;
 
+        common_chat_prompt gen;
         if (!autoparser.reasoning.start.empty()) {
-            data.generation_prompt = data.generation_prompt.substr(0, data.generation_prompt.find(autoparser.reasoning.start));
-            data.generation_prompt += autoparser.reasoning.start + msg.reasoning_content;
+            gen.append(data.generation_prompt.substr(0, data.generation_prompt.find(autoparser.reasoning.start)));
+            gen.append(autoparser.reasoning.start);
+            gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += autoparser.reasoning.end;
+                gen.append(autoparser.reasoning.end);
             }
+        } else {
+            gen.append(data.generation_prompt);
         }
 
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += msg.render_content();
+            gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_continuation(gen);
     }
 
     data.parser = autoparser.build_parser(inputs, parser_generation_prompt);

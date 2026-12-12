@@ -53,12 +53,15 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &   
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = ROLE + "\n" + THINK_START + msg.reasoning_content;
+        common_chat_prompt gen;
+        gen.append(ROLE + "\n" + THINK_START);
+        gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += THINK_END + msg.render_content();
+            gen.append(THINK_END);
+            gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_continuation(gen);
     }
 
     // The generation prompt pre-opens the think block when thinking is on, so

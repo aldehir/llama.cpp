@@ -38,12 +38,15 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = "<|im_start|>assistant\n<think>\n" + msg.reasoning_content;
+        common_chat_prompt gen;
+        gen.append("<|im_start|>assistant\n<think>\n");
+        gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "\n</think>\n\n" + msg.render_content();
+            gen.append("\n</think>\n\n");
+            gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_continuation(gen);
     }
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
