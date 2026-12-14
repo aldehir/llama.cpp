@@ -34,8 +34,8 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     // Create the result structure
     common_chat_params data;
     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
-    const std::string generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
-    data.generation_prompt.append(generation_prompt);
+    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
+    const std::string generation_prompt = data.generation_prompt.str();
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = autoparser.preserved_tokens;
     data.additional_stops.insert(data.additional_stops.end(),

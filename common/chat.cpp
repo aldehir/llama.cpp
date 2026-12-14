@@ -1354,10 +1354,10 @@ common_chat_prompt common_chat_template_generation_prompt_impl(
     return result;
 }
 
-std::string common_chat_template_generation_prompt(
+common_chat_prompt common_chat_template_generation_prompt(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {
-    return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt).str();
+    return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
 }
 
 namespace workaround {

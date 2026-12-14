@@ -29,7 +29,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         probe.add_generation_prompt = true;
         probe.enable_thinking       = false;
         try {
-            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
+            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe).str(), "<think></think>");
         } catch (const std::exception &) {
             // a template that cannot render without thinking keeps the default layout
         }

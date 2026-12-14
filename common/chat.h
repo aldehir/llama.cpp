@@ -334,9 +334,9 @@ struct common_chat_prompt {
 struct common_chat_params {
     common_chat_format                  format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     common_chat_prompt                  prompt;
+    common_chat_prompt                  generation_prompt;
     std::string                         grammar;
     bool                                grammar_lazy         = false;
-    common_chat_prompt                  generation_prompt;
     bool                                supports_thinking    = false;
     std::string                         thinking_start_tag;  // e.g., "<think>"
     std::vector<std::string>            thinking_end_tags;   // e.g., "</think>"
@@ -346,8 +346,7 @@ struct common_chat_params {
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
 
-    // set the generation prompt and append it to the prompt, which must not already end with one
-    // parts from the request (e.g. a continued message) keep their COMMON_CHAT_MARK_INPUT
+    // set the generation prompt and append it to the prompt
     void set_generation_prompt(const common_chat_prompt & gen);
 };
 
@@ -437,9 +436,7 @@ struct common_chat_session_params {
 
     std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
 
-    // parse special tokens in the user input parts of the generation prompt (e.g. a continued message)
-    // must match how the prompt is tokenized
-    bool input_special = true;
+    bool input_special = true; // if false, special tokens in the user input of the generation prompt are plain text
 
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string & text, bool parse_special)> tokenize;
@@ -527,7 +524,7 @@ common_chat_prompt common_chat_template_direct_apply(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs);
 
-std::string common_chat_template_generation_prompt(
+common_chat_prompt common_chat_template_generation_prompt(
     const common_chat_template &          tmpl,
     const autoparser::generation_params & inputs);
 
