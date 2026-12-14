@@ -29,7 +29,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         probe.add_generation_prompt = true;
         probe.enable_thinking       = false;
         try {
-            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
+            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe).str(), "<think></think>");
         } catch (const std::exception &) {
             // a template that cannot render without thinking keeps the default layout
         }
@@ -64,18 +64,20 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = GEN_PREFIX;
+        common_chat_prompt gen;
+        gen.append(GEN_PREFIX);
         if (supports_reasoning) {
-            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+            gen.append(compact_think ? "<think>" : "<think>\n");
+            gen.append(msg.reasoning_content, COMMON_CHAT_MARK_INPUT);
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+                gen.append(compact_think ? "</think>" : "\n</think>\n\n");
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += msg.render_content();
+            gen.append(msg.render_content(), COMMON_CHAT_MARK_INPUT);
         }
 
-        data.prompt.append(data.generation_prompt);
+        data.set_generation_prompt(gen);
     }
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {

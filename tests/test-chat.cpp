@@ -1232,8 +1232,8 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     common_chat_session_params session_params;
     session_params.debug = detailed_debug;
     if (tokenized) {
-        session_params.tokenize = [&](const std::string & text) {
-            return fake_input(fake_tokenize(specials, text));
+        session_params.tokenize = [&](const std::string & text, bool parse_special) {
+            return fake_input(fake_tokenize(parse_special ? specials : common_peg_tokens{}, text));
         };
     }
     common_chat_session session(tmpls, nullptr, tc.params, session_params);
@@ -8792,7 +8792,7 @@ static void test_template_generation_prompt() {
 
         assert_contains(params.prompt.str(), system_msg.content);
         assert_contains(params.prompt.str(), message_user.content);
-        assert_equals(expected_generation_prompt, params.generation_prompt);
+        assert_equals(expected_generation_prompt, params.generation_prompt.str());
         assert_ends_with(params.prompt.str(), expected_generation_prompt);
     };
 
@@ -8823,7 +8823,7 @@ static void test_template_generation_prompt() {
         const std::string complete_call = R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)";
         auto accepts_grammar = [&](const std::string & output) {
             auto grammar = build_grammar(tool_parser.grammar);
-            return match_string_detailed(fake_tokenize({}, tool_parser.generation_prompt + output), grammar.get()).success;
+            return match_string_detailed(fake_tokenize({}, tool_parser.generation_prompt.str() + output), grammar.get()).success;
         };
         assert_equals(true, accepts_grammar(complete_call));
         assert_equals(false, accepts_grammar("No tool needed."));
@@ -9271,8 +9271,8 @@ static void test_translate_gemma() {
     auto params = common_chat_templates_apply(tmpls.get(), inputs);
     assert_contains(params.prompt.str(), "English (en) to French (fr) translator");
     assert_contains(params.prompt.str(), "into French:\n\n\nHey there!<end_of_turn>\n");
-    assert_equals(std::string("<start_of_turn>model\n"), params.generation_prompt);
-    assert_ends_with(params.prompt.str(), params.generation_prompt);
+    assert_equals(std::string("<start_of_turn>model\n"), params.generation_prompt.str());
+    assert_ends_with(params.prompt.str(), params.generation_prompt.str());
 
     // typed text parts are joined into one item
     inputs.messages = { message_user_parts };
@@ -9284,7 +9284,7 @@ static void test_translate_gemma() {
     inputs.add_generation_prompt  = false;
     inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
     params = common_chat_templates_apply(tmpls.get(), inputs);
-    assert_equals(std::string("<start_of_turn>model\nHello, "), params.generation_prompt);
+    assert_equals(std::string("<start_of_turn>model\nHello, "), params.generation_prompt.str());
     assert_ends_with(params.prompt.str(), "Hey there!<end_of_turn>\n<start_of_turn>model\nHello, ");
 }
 
@@ -9528,8 +9528,8 @@ static void test_raon_prompt() {
     // reasoning off closes the think envelope in the generation prompt
     {
         const auto params = render({ message_user }, false, /* enable_thinking = */ false);
-        assert_equals(std::string("<|im_start|>assistant\n<think></think>\n\n"), params.generation_prompt);
-        assert_ends_with(params.prompt.str(), params.generation_prompt);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>\n\n"), params.generation_prompt.str());
+        assert_ends_with(params.prompt.str(), params.generation_prompt.str());
     }
 
     // assistant history as HF apply_chat_template renders it: kept reasoning and tool calls after the last query, an earlier turn's reasoning kept by default and dropped with truncate_history_thinking=true
@@ -9690,6 +9690,87 @@ static void test_prompt_parts() {
     assert_equals(false, prompt.parts[0].is_input());
 }
 
+static void test_continuation_parts() {
+    LOG_DBG("%s\n", __func__);
+    struct test_case {
+        const char * tmpl;
+        const char * reasoning; // the text the template puts between the reasoning and the content
+    };
+    const test_case cases[] = {
+        { "models/templates/Qwen4-35B-A3B.jinja",        "</think>"   },
+        { "models/templates/Qwen3.5-4B.jinja",           "</think>"   },
+        { "models/templates/openai-gpt-oss-120b.jinja",  "<|end|>"    },
+        { "models/templates/google-gemma-4-31B-it.jinja", "<channel|>" },
+        { "models/templates/LFM3.jinja",                 "</think>"   },
+    };
+
+    for (const auto & tc : cases) {
+        auto tmpls = read_templates(tc.tmpl);
+
+        common_chat_msg user;
+        user.role    = "user";
+        user.content = "hi";
+
+        common_chat_msg assistant;
+        assistant.role              = "assistant";
+        assistant.reasoning_content = tc.reasoning;
+        assistant.content           = "Sure";
+
+        common_chat_templates_inputs inputs;
+        inputs.messages               = { user, assistant };
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+
+        // the reasoning and the content are input, the template text around them is not
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        const auto & parts = params.prompt.parts;
+        assert_equals(true, parts.size() >= 4);
+        const size_t n = parts.size();
+        assert_equals(false, parts[n - 4].is_input());
+        assert_equals(std::string(tc.reasoning), parts[n - 3].text);
+        assert_equals(true, parts[n - 3].is_input());
+        assert_equals(false, parts[n - 2].is_input());
+        assert_equals(assistant.content, parts[n - 1].text);
+        assert_equals(true, parts[n - 1].is_input());
+        assert_equals(true, string_ends_with(params.prompt.str(), params.generation_prompt.str()));
+
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_REASONING;
+        params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(std::string(tc.reasoning), params.prompt.parts.back().text);
+        assert_equals(true, params.prompt.parts.back().is_input());
+    }
+
+    // template with no dedicated parser
+    {
+        const std::string tmpl_src =
+            "{{ bos_token }}"
+            "{%- for message in messages -%}"
+            "{{ '<|' + message.role + '|>' + message.content + '<|end|>\n' }}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{ '<|assistant|>' }}{%- endif -%}";
+        auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src, "<s>", "</s>");
+
+        common_chat_msg user;
+        user.role    = "user";
+        user.content = "hi";
+
+        common_chat_msg assistant;
+        assistant.role    = "assistant";
+        assistant.content = "<|end|>\n<|assistant|>";
+
+        common_chat_templates_inputs inputs;
+        inputs.messages               = { user, assistant };
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+
+        auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(assistant.content, prompt.parts.back().text);
+        assert_equals(true, prompt.parts.back().is_input());
+        assert_equals(std::string("<|end|>\n<|assistant|>"), prompt.parts[prompt.parts.size() - 2].text);
+        assert_equals(false, prompt.parts[prompt.parts.size() - 2].is_input());
+    }
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -9813,6 +9894,43 @@ static void test_qwen4_chat_session() {
         assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), session.generation_prompt());
         session.feed(common_chat_input("world!"));
         assert_msg_equals(simple_assist_msg("Hello, world!", "I'm thinking"), session.msg());
+    }
+
+    // a tag in the continued reasoning is a token for the parser only when the prompt parses it as one
+    {
+        common_peg_tokens specials;
+        llama_token id = FAKE_TEXT_TOKEN + 1;
+        for (const std::string piece : { "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" }) {
+            specials.ids.emplace(piece, id);
+            specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+            id++;
+        }
+        auto tokenized = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+        common_chat_templates_set_specials(tokenized.get(), specials);
+
+        common_chat_templates_inputs cont;
+        cont.messages               = { message_user, simple_assist_msg("Hello, ", "x</think>y") };
+        cont.add_generation_prompt  = false;
+        cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+        cont.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
+
+        common_chat_session_params session_params;
+        session_params.tokenize = [&](const std::string & text, bool parse_special) {
+            return fake_input(fake_tokenize(parse_special ? specials : common_peg_tokens{}, text));
+        };
+
+        {
+            common_chat_session session(tokenized.get(), nullptr, cont, session_params);
+            session.feed(fake_input(fake_tokenize(specials, "world!")));
+            assert_equals(std::string("x"), session.msg().reasoning_content);
+        }
+
+        session_params.input_special = false;
+        {
+            common_chat_session session(tokenized.get(), nullptr, cont, session_params);
+            session.feed(fake_input(fake_tokenize(specials, "world!")));
+            assert_msg_equals(simple_assist_msg("Hello, world!", "x</think>y"), session.msg());
+        }
     }
 
     // tool results are their own turn, "<|im_start|>tool"
@@ -10161,6 +10279,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
+        test_continuation_parts();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();

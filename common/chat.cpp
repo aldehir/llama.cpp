@@ -1330,7 +1330,7 @@ common_chat_prompt common_chat_template_direct_apply(
     return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
 }
 
-std::string common_chat_template_generation_prompt_impl(
+common_chat_prompt common_chat_template_generation_prompt_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override,
@@ -1349,10 +1349,12 @@ std::string common_chat_template_generation_prompt_impl(
     while (prefix_len < min_size && no_gen_prompt[prefix_len] == gen_prompt[prefix_len]) {
         prefix_len++;
     }
-    return gen_prompt.substr(prefix_len);
+    common_chat_prompt result;
+    result.append(gen_prompt.substr(prefix_len));
+    return result;
 }
 
-std::string common_chat_template_generation_prompt(
+common_chat_prompt common_chat_template_generation_prompt(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {
     return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
@@ -1783,7 +1785,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         data.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
         data.format                    = COMMON_CHAT_FORMAT_PEG_NATIVE;
         data.parser                    = build_chat_peg_parser([&data](common_chat_peg_builder &p) {
-            return p.literal(data.generation_prompt) << p.content(p.rest());
+            return p.literal(data.generation_prompt.str()) << p.content(p.rest());
         });
         return data;
     }
@@ -1820,7 +1822,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             }
         }
         const auto & arena = auto_params.parser;
-        LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.c_str());
+        LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.str().c_str());
         return auto_params;
     } catch (const std::exception & e) {
         throw std::invalid_argument(std::string("Unable to generate parser for this template. Automatic parser generation failed: ") + e.what());
@@ -1901,62 +1903,18 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     return params;
 }
 
-// the parsers append the continued message to the prompt as part of generation_prompt, with mark 0
-// mark its reasoning and content as input again
-static void chat_mark_continuation(common_chat_prompt & prompt, const std::string & generation_prompt, const common_chat_msg & msg) {
-    if (prompt.parts.empty() || generation_prompt.empty()) {
-        return;
-    }
-    auto & last = prompt.parts.back();
-    if (last.mark != 0 || !string_ends_with(last.text, generation_prompt)) {
-        return;
-    }
-
-    // find the spans from the end: [tmpl] reasoning [tmpl] content [tmpl]
-    struct span {
-        size_t pos;
-        size_t len;
-    };
-    std::vector<span> spans;
-    size_t end = generation_prompt.size();
-    for (const std::string & text : { msg.render_content(), msg.reasoning_content }) {
-        if (text.empty() || end < text.size()) {
-            continue;
-        }
-        const size_t pos = generation_prompt.rfind(text, end - text.size());
-        if (pos != std::string::npos) {
-            spans.insert(spans.begin(), { pos, text.size() });
-            end = pos;
-        }
-    }
-    if (spans.empty()) {
-        return;
-    }
-
-    last.text.resize(last.text.size() - generation_prompt.size());
-    if (last.text.empty()) {
-        prompt.parts.pop_back();
-    }
-    size_t start = 0;
-    for (const auto & s : spans) {
-        prompt.append(generation_prompt.substr(start, s.pos - start));
-        prompt.append(generation_prompt.substr(s.pos, s.len), COMMON_CHAT_MARK_INPUT);
-        start = s.pos + s.len;
-    }
-    prompt.append(generation_prompt.substr(start));
-}
-
 common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                const struct common_chat_templates_inputs & inputs) {
     GGML_ASSERT(tmpls != nullptr);
-    if (!inputs.use_jinja) {
-        return common_chat_templates_apply_legacy(tmpls, inputs);
+    return inputs.use_jinja ? common_chat_templates_apply_jinja(tmpls, inputs) :
+                              common_chat_templates_apply_legacy(tmpls, inputs);
+}
+
+void common_chat_params::set_generation_prompt(const common_chat_prompt & gen) {
+    generation_prompt = gen;
+    for (const auto & part : gen.parts) {
+        prompt.append(part.text, part.mark);
     }
-    auto params = common_chat_templates_apply_jinja(tmpls, inputs);
-    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.messages.empty()) {
-        chat_mark_continuation(params.prompt, params.generation_prompt, inputs.messages.back());
-    }
-    return params;
 }
 
 std::string common_chat_prompt::str() const {
@@ -2037,9 +1995,9 @@ void common_chat_input::prepend(const common_chat_input & prefix) {
     text = prefix.text + text;
 }
 
-common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text) {
+common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text, bool parse_special) {
     common_chat_input input;
-    auto tokens = common_tokenize(vocab, text, false, true);
+    auto tokens = common_tokenize(vocab, text, false, parse_special);
     for (size_t i = 0; i < tokens.size(); i++) {
         std::string piece = common_token_to_piece(vocab, tokens[i], true);
         if (i == 0 && std::isspace(piece[0]) && !std::isspace(text[0])) {
@@ -2156,7 +2114,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     grammar_text           = std::move(applied.grammar);
     grammar_lazy           = applied.grammar_lazy;
     stops                  = std::move(applied.additional_stops);
-    generation_prompt_text = applied.generation_prompt;
+    generation_prompt_text = applied.generation_prompt.str();
     thinking_start         = std::move(applied.thinking_start_tag);
     thinking_ends          = std::move(applied.thinking_end_tags);
     media_marker_text      = params.media_marker;
@@ -2165,12 +2123,29 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     parser_params.debug             = params.debug;
     parser_params.parser            = std::move(applied.parser);
 
-    if (vocab) {
-        parser_params.generation_prompt = common_chat_input_tokenize(vocab, applied.generation_prompt);
-    } else if (params.tokenize) {
-        parser_params.generation_prompt = params.tokenize(applied.generation_prompt);
+    if (vocab || params.tokenize) {
+        auto tokenize = [&](const std::string & text, bool parse_special) {
+            return vocab ? common_chat_input_tokenize(vocab, text, parse_special) : params.tokenize(text, parse_special);
+        };
+        if (params.input_special) {
+            // same as the prompt, which is tokenized as a single text
+            parser_params.generation_prompt = tokenize(generation_prompt_text, true);
+        } else {
+            for (const auto & part : applied.generation_prompt.parts) {
+                parser_params.generation_prompt.append(tokenize(part.text, !part.is_input()));
+            }
+        }
     } else {
-        parser_params.generation_prompt = common_chat_input(applied.generation_prompt);
+        parser_params.generation_prompt = common_chat_input(generation_prompt_text);
+    }
+
+    if (vocab) {
+        // the grammar prefill must see the same tokens as the parser
+        for (const llama_token token : parser_params.generation_prompt.tokens) {
+            if (token != LLAMA_TOKEN_NULL) {
+                generation_prompt_tokens.push_back(token);
+            }
+        }
     }
 
     delimiters = std::move(applied.message_delimiters);
@@ -2206,6 +2181,7 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     }
     sampling.grammar_lazy      = grammar_lazy;
     sampling.generation_prompt = generation_prompt_text;
+    sampling.generation_prompt_tokens = generation_prompt_tokens;
     sampling.preserved_tokens.insert(preserved_tokens.begin(), preserved_tokens.end());
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
 }

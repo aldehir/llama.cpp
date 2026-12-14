@@ -1708,6 +1708,7 @@ json oaicompat_chat_params_parse(
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
     session_params.media_marker = media_marker;
+    session_params.input_special = opt.chat_input_special;
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();

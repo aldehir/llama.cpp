@@ -32,7 +32,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     const std::optional<json> & additional_context = std::nullopt);
 
 // the suffix a template appends when add_generation_prompt is set
-std::string common_chat_template_generation_prompt_impl(
+common_chat_prompt common_chat_template_generation_prompt_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override = std::nullopt,
