@@ -2,34 +2,22 @@
 
 namespace {
 
-common_peg_parser json_value_for_types(common_chat_peg_builder & p, common_chat_schema::type_set types, bool allow_python = false) {
+common_peg_parser json_value_for_types(common_chat_peg_builder & p, common_chat_schema::type_set types) {
     auto json_value = p.choice();
     if (types.has(common_chat_schema::TYPE_OBJECT)) {
-        json_value |= p.json_object();
-        if (allow_python) {
-            json_value |= p.python_dict();
-        }
+        json_value |= p.json_object() | p.python_dict();
     }
     if (types.has(common_chat_schema::TYPE_ARRAY)) {
-        json_value |= p.json_array();
-        if (allow_python) {
-            json_value |= p.python_array();
-        }
+        json_value |= p.json_array() | p.python_array();
     }
     if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
         json_value |= p.json_number();
     }
     if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
-        json_value |= p.json_bool();
-        if (allow_python) {
-            json_value |= p.python_bool();
-        }
+        json_value |= p.json_bool() | p.python_bool();
     }
     if (types.has(common_chat_schema::TYPE_NULL)) {
-        json_value |= p.json_null();
-        if (allow_python) {
-            json_value |= p.python_null();
-        }
+        json_value |= p.json_null() | p.python_null();
     }
     return json_value;
 }
@@ -149,7 +137,7 @@ common_peg_parser build_loose_tool_body(
         } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
             arg_value = xml_arg_string_loose(p);
         } else {
-            auto json_value = json_value_for_types(p, types, /* allow_python = */ true);
+            auto json_value = json_value_for_types(p, types);
             arg_value = p.gbnf(
                 p.atomic(p.space() + p.tool_arg_json_value(json_value) + p.space() + xml_arg_close_loose(p)) | xml_arg_string_loose(p),
                 "xml-arg-string-loose");
