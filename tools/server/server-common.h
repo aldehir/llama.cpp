@@ -385,6 +385,7 @@ struct server_chat_params {
     bool use_jinja;
     bool prefill_assistant;
     common_reasoning_format reasoning_format;
+    common_tool_grammar tool_grammar = COMMON_TOOL_GRAMMAR_ON;
     std::map<std::string, std::string> chat_template_kwargs; // mapping key --> json value
     common_chat_templates_ptr tmpls;
     bool allow_image;

@@ -746,11 +746,22 @@ std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const json & too
                     throw std::invalid_argument("Expected 'defer_loading' to be a boolean, got " + defer.dump());
                 }
 
+                // "strict" sits on the function, or on the tool next to "type"; the function wins (null means false)
+                const json & strict_val = function.contains("strict") ? function.at("strict")
+                                                                      : tool.value("strict", json(false));
+                bool strict = false;
+                if (strict_val.is_boolean()) {
+                    strict = strict_val.get<bool>();
+                } else if (!strict_val.is_null()) {
+                    throw std::invalid_argument("Expected 'strict' to be a boolean, got " + strict_val.dump());
+                }
+
                 result.push_back({
                     /* .name = */ function.at("name"),
                     /* .description = */ function.value("description", ""),
                     /* .parameters = */ function.value("parameters", json::object()).dump(),
                     /* .defer_loading = */ defer.get<bool>(),
+                    /* .strict = */ strict,
                 });
             }
         }
@@ -1206,6 +1217,27 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
     throw std::runtime_error("Unknown reasoning format: " + format);
 }
 
+const char * common_tool_grammar_name(common_tool_grammar mode) {
+    switch (mode) {
+        case COMMON_TOOL_GRAMMAR_ON:
+            return "on";
+        case COMMON_TOOL_GRAMMAR_OFF:
+            return "off";
+        default:
+            throw std::runtime_error("Unknown tool grammar mode");
+    }
+}
+
+common_tool_grammar common_tool_grammar_from_name(const std::string & mode) {
+    if (mode == "on") {
+        return COMMON_TOOL_GRAMMAR_ON;
+    }
+    if (mode == "off") {
+        return COMMON_TOOL_GRAMMAR_OFF;
+    }
+    throw std::invalid_argument("Unknown tool grammar mode: " + mode);
+}
+
 static_assert(COMMON_CHAT_MARK_INPUT == jinja::MARK_INPUT, "bit 0 must be the jinja input mark");
 
 // distinct texts of the media_marker parts
@@ -1577,6 +1609,11 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                                                             const struct common_chat_templates_inputs & inputs) {
     common_chat_generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
+    params.tool_strict.reserve(inputs.tools.size());
+    for (const auto & tool : inputs.tools) {
+        params.tool_strict.push_back(tool.strict);
+    }
+    params.tool_grammar = inputs.tool_grammar;
     const auto & tmpl =
         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
     const auto & src             = tmpl.source();

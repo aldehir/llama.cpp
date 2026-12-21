@@ -614,6 +614,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 if (tool.contains("defer_loading")) {
                     oai_tools.back()["defer_loading"] = tool.at("defer_loading");
                 }
+                if (tool.contains("strict")) {
+                    oai_tools.back()["function"]["strict"] = tool.at("strict");
+                }
             }
             oai_body["tools"] = oai_tools;
         }

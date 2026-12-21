@@ -142,9 +142,10 @@ class common_chat_peg_builder : public common_peg_parser_builder {
                                               bool                           allow_json_literals,
                                               bool                           allow_undeclared = false);
 
-  private:
     // Python values plus JSON true/false/null.
     common_peg_parser python_or_json_value();
+
+  private:
 
     // Implementation helpers for standard_json_tools — one per JSON tool call layout mode
     common_peg_parser build_json_tools_function_is_key(const common_json & tools,
