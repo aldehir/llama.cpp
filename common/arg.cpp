@@ -3913,6 +3913,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK"));
     add_opt(common_arg(
+        {"--tool-grammar"}, "[on|off]",
+        "controls whether a grammar sampler constrains tool calls ('on' or 'off', default: 'on');\n"
+        "when 'off', grammar is skipped unless tool_choice is required or a tool sets strict=true",
+        [](common_params & params, const std::string & value) {
+            params.tool_grammar = common_tool_grammar_from_name(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_TOOL_GRAMMAR"));
+    add_opt(common_arg(
         {"-rea", "--reasoning"}, "[on|off|auto]",
         "Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template))",
         [](common_params & params, const std::string & value) {

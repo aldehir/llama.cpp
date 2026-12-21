@@ -217,6 +217,7 @@ struct common_chat_tool {
 
     // withheld from the system prompt, a tool_reference reveals it later in the conversation
     bool defer_loading = false;
+    bool strict        = false;
 };
 
 enum common_chat_tool_choice_mode {
@@ -269,6 +270,7 @@ struct common_chat_templates_inputs {
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_tool_grammar                   tool_grammar        = COMMON_TOOL_GRAMMAR_ON;
     bool                                  prompt_hints        = true;
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
@@ -403,7 +405,9 @@ constexpr const char * COMMON_CHAT_DIALECT_CONTENT_ONLY = "Content-only";
 struct common_chat_generation_params {
     common_json                           messages;
     common_json                           tools;
-    common_chat_tool_choice               tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    std::vector<bool>                     tool_strict; // parallel to tools
+    common_chat_tool_choice               tool_choice  = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_tool_grammar                   tool_grammar = COMMON_TOOL_GRAMMAR_ON;
     common_json                           json_schema;
     bool                                  parallel_tool_calls = true;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
@@ -427,6 +431,27 @@ struct common_chat_generation_params {
 
     bool has_continuation() const {
         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();
+    }
+
+    bool is_tool_strict(size_t tool_index) const {
+        return tool_grammar == COMMON_TOOL_GRAMMAR_ON ||
+               (tool_index < tool_strict.size() && tool_strict[tool_index]);
+    }
+
+    bool needs_tool_grammar() const {
+        if (!tools.is_array() || tools.empty() || tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+            return false;
+        }
+        if (tool_grammar == COMMON_TOOL_GRAMMAR_ON || tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            return true;
+        }
+        bool any_strict = false;
+        common_chat_foreach_tool(tools, tool_choice, [&](size_t tool_index, const common_json &) {
+            if (tool_index < tool_strict.size() && tool_strict[tool_index]) {
+                any_strict = true;
+            }
+        });
+        return any_strict;
     }
 };
 
@@ -506,6 +531,9 @@ class common_chat_session {
 // used by arg and server
 const char *            common_reasoning_format_name(common_reasoning_format format);
 common_reasoning_format common_reasoning_format_from_name(const std::string & format);
+
+const char *        common_tool_grammar_name(common_tool_grammar mode);
+common_tool_grammar common_tool_grammar_from_name(const std::string & mode);
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools);
 

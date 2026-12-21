@@ -2,6 +2,236 @@
 
 namespace {
 
+common_peg_parser json_value_for_types(common_chat_peg_builder & p, common_chat_schema::type_set types, bool allow_python = false) {
+    auto json_value = p.choice();
+    if (types.has(common_chat_schema::TYPE_OBJECT)) {
+        json_value |= p.json_object();
+        if (allow_python) {
+            json_value |= p.python_dict();
+        }
+    }
+    if (types.has(common_chat_schema::TYPE_ARRAY)) {
+        json_value |= p.json_array();
+        if (allow_python) {
+            json_value |= p.python_array();
+        }
+    }
+    if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
+        json_value |= p.json_number();
+    }
+    if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+        json_value |= p.json_bool();
+        if (allow_python) {
+            json_value |= p.python_bool();
+        }
+    }
+    if (types.has(common_chat_schema::TYPE_NULL)) {
+        json_value |= p.json_null();
+        if (allow_python) {
+            json_value |= p.python_null();
+        }
+    }
+    return json_value;
+}
+
+common_peg_parser xml_arg_close_strict(common_chat_peg_builder & p) {
+    return p.rule("xml-arg-close", [&]() {
+        return p.tool_arg_close(p.literal("\n</parameter>\n"));
+    });
+}
+
+common_peg_parser xml_arg_string_strict(common_chat_peg_builder & p) {
+    return p.rule("xml-arg-string", [&]() {
+        auto delim     = p.literal("\n</parameter>\n");
+        auto arg_close = p.tool_arg_close(delim);
+        // The model may write an empty string with a single "\n"
+        auto arg_lead  = p.gbnf(p.peek(delim) | p.literal("\n") | p.eps(), "");
+        return arg_lead + p.through(p.tool_arg_string_value(p.until(delim)), arg_close);
+    });
+}
+
+common_peg_parser xml_func_close_strict(common_chat_peg_builder & p) {
+    return p.rule("xml-func-close", [&]() {
+        return p.tool_close(p.literal("</function>\n"));
+    });
+}
+
+common_peg_parser xml_arg_close_loose(common_chat_peg_builder & p) {
+    return p.rule("xml-arg-close-loose", [&]() {
+        return p.tool_arg_close(p.literal("\n</parameter>") | p.literal("</parameter>")) + p.space();
+    });
+}
+
+common_peg_parser xml_arg_string_loose(common_chat_peg_builder & p) {
+    return p.rule("xml-arg-string-loose", [&]() {
+        auto delim     = p.literal("\n</parameter>") | p.literal("</parameter>");
+        auto close_tag = p.tool_arg_close(delim);
+        auto arg_lead  = p.gbnf(p.peek(delim) | p.literal("\n") | p.eps(), "");
+        return arg_lead + p.through(p.tool_arg_string_value(p.until(delim)), { { close_tag, p.space() } });
+    });
+}
+
+common_peg_parser xml_arg_json_loose(common_chat_peg_builder & p) {
+    return p.rule("xml-arg-json-loose", [&]() {
+        auto val = p.json() | p.python_or_json_value();
+        return p.gbnf(
+            p.atomic(p.space() + p.tool_arg_json_value(val) + p.space() + xml_arg_close_loose(p)) | xml_arg_string_loose(p),
+            "xml-arg-string-loose");
+    });
+}
+
+common_peg_parser xml_arg_any(common_chat_peg_builder & p) {
+    return p.rule("xml-arg-any", [&]() {
+        auto any_val_types = p.json_object() | p.json_array() | p.json_number() | p.json_bool() | p.json_null()
+                           | p.python_bool() | p.python_null() | p.python_dict() | p.python_array();
+        auto any_val       = p.gbnf(
+            p.atomic(p.space() + p.tool_arg_json_value(any_val_types) + p.space() + xml_arg_close_loose(p)) | xml_arg_string_loose(p),
+            "xml-arg-string-loose");
+        return p.tool_arg(p.tool_arg_open("<parameter=" + p.tool_arg_name(p.chars("[^>\\r\\n]", 1, -1)) + ">") + any_val);
+    });
+}
+
+common_peg_parser xml_func_close_loose(common_chat_peg_builder & p) {
+    return p.rule("xml-func-close-loose", [&]() {
+        return p.tool_close(p.literal("</function>") + p.space());
+    });
+}
+
+common_peg_parser build_strict_tool_body(
+        common_chat_peg_builder & p,
+        size_t                    tool_index,
+        const json &              function) {
+    std::vector<common_peg_parser> required_args;
+    std::vector<common_peg_parser> optional_args;
+
+    foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+        auto rule_name = "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index);
+        auto arg_open  = p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param.name)) + ">");
+        auto types     = param.schema->value_types();
+
+        auto arg_value = p.eps();
+        if (!types.has(common_chat_schema::TYPE_STRING)) {
+            arg_value = p.literal("\n") + p.tool_arg_json_value(p.schema(p.json(), rule_name + "-schema", doc, *param.schema)) + xml_arg_close_strict(p);
+        } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
+            arg_value = xml_arg_string_strict(p);
+        } else {
+            // The string alternative accepts any text, so the grammar only keeps the raw string
+            // rule. The parser still tries the JSON alternatives first to type the value.
+            auto json_value = json_value_for_types(p, types);
+            arg_value = p.gbnf(p.atomic(p.literal("\n") + p.tool_arg_json_value(json_value) + xml_arg_close_strict(p)) | xml_arg_string_strict(p), "xml-arg-string");
+        }
+
+        auto arg_rule = p.rule(rule_name, p.tool_arg(arg_open + arg_value));
+        (param.required ? required_args : optional_args).push_back(arg_rule);
+    });
+
+    // Accept required arguments in any order, as Qwen does not always adhere to the order provided.
+    auto args = p.permute("tool-" + std::to_string(tool_index) + "-args", required_args);
+    if (!optional_args.empty()) {
+        args = args + p.zero_or_more(p.choice(optional_args));
+    }
+
+    return p.literal("\n") + p.tool_args(args) + xml_func_close_strict(p);
+}
+
+common_peg_parser build_loose_tool_body(
+        common_chat_peg_builder & p,
+        const json &              function) {
+    auto loose_args = p.choice();
+
+    foreach_parameter(function, [&](size_t /* param_index */, const common_chat_schema_property & param, const common_chat_schema_document_ptr & /* doc */) {
+        auto arg_open = p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param.name)) + ">");
+        auto types    = param.schema->value_types();
+
+        auto arg_value = p.eps();
+        if (!types.has(common_chat_schema::TYPE_STRING)) {
+            arg_value = xml_arg_json_loose(p);
+        } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
+            arg_value = xml_arg_string_loose(p);
+        } else {
+            auto json_value = json_value_for_types(p, types, /* allow_python = */ true);
+            arg_value = p.gbnf(
+                p.atomic(p.space() + p.tool_arg_json_value(json_value) + p.space() + xml_arg_close_loose(p)) | xml_arg_string_loose(p),
+                "xml-arg-string-loose");
+        }
+
+        loose_args |= p.tool_arg(arg_open + arg_value);
+    });
+
+    loose_args |= xml_arg_any(p);
+
+    auto args = p.gbnf(p.zero_or_more(loose_args), "xml-arg-any*");
+    return p.space() + p.tool_args(args) + xml_func_close_loose(p);
+}
+
+common_peg_parser build_tool_calls_parser(
+        common_chat_peg_builder &             p,
+        const common_chat_generation_params & inputs,
+        const common_peg_parser &             reasoning,
+        bool                                  is_qwen3_coder,
+        bool                                  include_grammar) {
+    auto min_calls   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+    auto more        = (inputs.parallel_tool_calls || !include_grammar) ? p.zero_or_more(p.ref("tool-call")) : p.eps();
+    auto tc_lead     = include_grammar ? p.literal("\n") : p.space();
+    auto tc_close    = include_grammar ? p.token("</tool_call>") : p.optional(p.token("</tool_call>"));
+    auto starts      = p.token("<tool_call>");
+    auto tool_calls  = p.choice();
+    auto tool_choice = p.choice();
+
+    common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
+        const auto & function = tool.at("function");
+        std::string  name     = function.at("name");
+
+        auto opener = p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">");
+        auto body   = inputs.is_tool_strict(tool_index)
+            ? build_strict_tool_body(p, tool_index, function)
+            : build_loose_tool_body(p, function);
+
+        tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(opener + body));
+
+        if (is_qwen3_coder) {
+            // Qwen3-Coder models sometimes omit <tool_call>, so the full <function=name> opener is also a trigger.
+            // Do not trigger on <function alone, it occurs in normal content, e.g. #include <functional>.
+            tool_calls |= p.trigger_rule("tool-calls-" + std::to_string(tool_index), opener, body + tc_close + p.space() + more);
+            starts     |= opener;
+        }
+    });
+
+    if (!include_grammar) {
+        auto any_opener = p.atomic(
+            p.tool_open("<function=" + p.tool_name(p.chars("[^>\\r\\n]", 1, -1)) + ">") +
+            p.space() +
+            p.peek(p.literal("<parameter=") | p.literal("</function>")));
+        auto any_body   = p.tool_args(p.zero_or_more(xml_arg_any(p))) + xml_func_close_loose(p);
+        auto any_tool   = p.rule("tool-any", p.tool(any_opener + any_body));
+        tool_choice    |= any_tool;
+
+        if (is_qwen3_coder) {
+            tool_calls |= p.rule("tool-calls-any", any_tool + tc_close + p.space() + more);
+            starts     |= p.literal("<function=");
+        }
+    }
+
+    auto tool_call_body = tool_choice + tc_close + p.space();
+    p.rule("tool-call", p.token("<tool_call>") + tc_lead + tool_call_body);
+
+    tool_calls |= p.trigger_rule("tool-calls", p.token("<tool_call>"), tc_lead + tool_call_body + more);
+
+    // The templates separate content from the tool calls with one or two newlines,
+    // stop the content before them
+    auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
+
+    if (!include_grammar) {
+        auto step = ((p.literal("\n\n") | p.literal("\n") | p.eps()) + tool_calls)
+                  | p.content(p.any());
+        auto body = p.content(p.until(content_end))
+                  + p.zero_or_more(step + p.content(p.until(content_end)));
+        return reasoning << body;
+    }
+
+    return reasoning << p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1);
+}
+
 struct qwen3_coder_dialect final : common_chat_dialect {
     const char * name() const override { return "Qwen3-Coder"; }
 
@@ -69,7 +299,7 @@ common_chat_params qwen3_coder_dialect::init(
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || inputs.needs_tool_grammar();
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -115,95 +345,7 @@ common_chat_params qwen3_coder_dialect::init(
 
         // Tool call parser
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
-            // The model may write an empty string with a single "\n"
-            auto arg_lead   = p.gbnf(p.peek(p.literal("\n</parameter>\n")) | p.literal("\n") | p.eps(), "");
-            auto arg_string = p.rule("xml-arg-string",
-                arg_lead + p.through(p.tool_arg_string_value(p.until("\n</parameter>\n")), arg_close));
-
-            auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
-
-            auto more       = inputs.parallel_tool_calls ? p.zero_or_more(p.ref("tool-call")) : p.eps();
-            auto starts     = p.token("<tool_call>");
-            auto tool_calls = p.choice();
-
-            auto tool_choice = p.choice();
-            common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
-                const auto & function = tool.at("function");
-                std::string  name     = function.at("name");
-
-                std::vector<common_peg_parser> required_args;
-                std::vector<common_peg_parser> optional_args;
-
-                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
-                    auto rule_name = "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index);
-
-                    auto arg_open = p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param.name)) + ">");
-
-                    auto types = param.schema->value_types();
-
-                    auto arg_value = p.eps();
-                    if (!types.has(common_chat_schema::TYPE_STRING)) {
-                        arg_value = p.literal("\n") + p.tool_arg_json_value(p.schema(p.json(), rule_name + "-schema", doc, *param.schema)) + arg_close;
-                    } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
-                        arg_value = arg_string;
-                    } else {
-                        // The string alternative accepts any text, so the grammar only keeps the raw string
-                        // rule. The parser still tries the JSON alternatives first to type the value.
-                        auto json_value = p.choice();
-                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
-                            json_value |= p.json_object();
-                        }
-                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
-                            json_value |= p.json_array();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
-                            json_value |= p.json_number();
-                        }
-                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
-                            json_value |= p.json_bool();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NULL)) {
-                            json_value |= p.json_null();
-                        }
-                        arg_value = p.gbnf(p.atomic(p.literal("\n") + p.tool_arg_json_value(json_value) + arg_close) | arg_string, "xml-arg-string");
-                    }
-
-                    auto arg_rule = p.rule(rule_name, p.tool_arg(arg_open + arg_value));
-
-                    (param.required ? required_args : optional_args).push_back(arg_rule);
-                });
-
-                // Accept required arguments in any order, as Qwen does not always adhere to the
-                // order provided.
-                auto args = p.permute("tool-" + std::to_string(tool_index) + "-args", required_args);
-                if (!optional_args.empty()) {
-                    args = args + p.zero_or_more(p.choice(optional_args));
-                }
-
-                auto opener = p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">");
-                auto body   = p.literal("\n") + p.tool_args(args) + p.tool_close(p.literal("</function>\n"));
-
-                tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(opener + body));
-
-                if (is_qwen3_coder) {
-                    // Qwen3-Coder models sometimes omit <tool_call>, so the full <function=name> opener is also a trigger.
-                    // Do not trigger on <function alone, it occurs in normal content, e.g. #include <functional>.
-                    tool_calls |= p.trigger_rule("tool-calls-" + std::to_string(tool_index), opener, body + p.token("</tool_call>") + p.space() + more);
-                    starts     |= opener;
-                }
-            });
-
-            auto tool_call_body = tool_choice + p.token("</tool_call>") + p.space();
-            p.rule("tool-call", p.token("<tool_call>") + p.literal("\n") + tool_call_body);
-
-            tool_calls |= p.trigger_rule("tool-calls", p.token("<tool_call>"), p.literal("\n") + tool_call_body + more);
-
-            // The templates separate content from the tool calls with one or two newlines,
-            // stop the content before them
-            auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
-
-            return generation_prompt + (reasoning << p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1));
+            return generation_prompt + build_tool_calls_parser(p, inputs, reasoning, is_qwen3_coder, include_grammar);
         }
 
         // Content only parser

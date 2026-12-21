@@ -464,6 +464,11 @@ enum common_reasoning_format {
     // see: https://github.com/ggml-org/llama.cpp/pull/15408
 };
 
+enum common_tool_grammar {
+    COMMON_TOOL_GRAMMAR_ON,
+    COMMON_TOOL_GRAMMAR_OFF,
+};
+
 
 struct lr_opt {
     float    lr0          = 1e-5; // learning rate at first epoch
@@ -712,6 +717,7 @@ struct common_params {
     bool prompt_hints = true;
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    common_tool_grammar     tool_grammar     = COMMON_TOOL_GRAMMAR_ON;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
