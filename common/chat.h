@@ -402,6 +402,12 @@ std::string common_chat_format_example(const struct common_chat_templates *     
 
 constexpr const char * COMMON_CHAT_DIALECT_CONTENT_ONLY = "Content-only";
 
+enum common_chat_grammar_mode {
+    COMMON_CHAT_GRAMMAR_NONE,  // no grammar sampler; parser runs best-effort
+    COMMON_CHAT_GRAMMAR_LAZY,  // grammar triggers on tool calls (tool_choice == AUTO)
+    COMMON_CHAT_GRAMMAR_EAGER, // grammar active from token 0 (response_format or tool_choice == REQUIRED)
+};
+
 struct common_chat_generation_params {
     common_json                           messages;
     common_json                           tools;
@@ -433,13 +439,21 @@ struct common_chat_generation_params {
         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();
     }
 
+    bool has_response_format() const {
+        return json_schema.is_object() && !json_schema.empty();
+    }
+
+    bool has_active_tools() const {
+        return tools.is_array() && !tools.empty() && tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    }
+
     bool is_tool_strict(size_t tool_index) const {
         return tool_grammar == COMMON_TOOL_GRAMMAR_ON ||
                (tool_index < tool_strict.size() && tool_strict[tool_index]);
     }
 
     bool needs_tool_grammar() const {
-        if (!tools.is_array() || tools.empty() || tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (!has_active_tools()) {
             return false;
         }
         if (tool_grammar == COMMON_TOOL_GRAMMAR_ON ||
@@ -455,6 +469,18 @@ struct common_chat_generation_params {
             }
         });
         return any_strict;
+    }
+
+    common_chat_grammar_mode get_grammar_mode() const {
+        if (has_response_format()) {
+            return COMMON_CHAT_GRAMMAR_EAGER;
+        }
+        if (needs_tool_grammar()) {
+            return tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO
+                ? COMMON_CHAT_GRAMMAR_LAZY
+                : COMMON_CHAT_GRAMMAR_EAGER;
+        }
+        return COMMON_CHAT_GRAMMAR_NONE;
     }
 };
 
