@@ -159,7 +159,7 @@ common_peg_parser build_tool_calls_parser(
         bool                                  is_qwen3_coder,
         bool                                  include_grammar) {
     auto min_calls   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
-    auto more        = (inputs.parallel_tool_calls || !include_grammar) ? p.zero_or_more(p.ref("tool-call")) : p.eps();
+    auto more        = inputs.parallel_tool_calls ? p.zero_or_more(p.ref("tool-call")) : p.eps();
     auto tc_lead     = include_grammar ? p.literal("\n") : p.space();
     auto tc_close    = include_grammar ? p.token("</tool_call>") : p.optional(p.token("</tool_call>"));
     auto starts      = p.token("<tool_call>");

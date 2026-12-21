@@ -444,7 +444,8 @@ struct common_chat_generation_params {
         }
         if (tool_grammar == COMMON_TOOL_GRAMMAR_ON ||
             tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ||
-            !tool_choice.allowed.empty()) {
+            !tool_choice.allowed.empty() ||
+            !parallel_tool_calls) {
             return true;
         }
         bool any_strict = false;
