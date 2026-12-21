@@ -3915,7 +3915,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--tool-grammar"}, "[on|off]",
         "controls whether a grammar sampler constrains tool calls ('on' or 'off', default: 'on');\n"
-        "when 'off', grammar is skipped unless tool_choice is required or a tool sets strict=true",
+        "when 'off', grammar is skipped unless tool_choice restricts tools or a tool sets strict=true",
         [](common_params & params, const std::string & value) {
             params.tool_grammar = common_tool_grammar_from_name(value);
         }

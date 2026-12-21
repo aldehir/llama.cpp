@@ -442,7 +442,9 @@ struct common_chat_generation_params {
         if (!tools.is_array() || tools.empty() || tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
             return false;
         }
-        if (tool_grammar == COMMON_TOOL_GRAMMAR_ON || tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+        if (tool_grammar == COMMON_TOOL_GRAMMAR_ON ||
+            tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ||
+            !tool_choice.allowed.empty()) {
             return true;
         }
         bool any_strict = false;

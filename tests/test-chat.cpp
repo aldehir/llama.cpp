@@ -4457,7 +4457,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
-        // Undeclared tool name when grammar is off (including with allowed_tools auto and bare <function=...>)
+        // Undeclared tool name when grammar is off (including bare <function=...>)
         tst.test(
                "<tool_call>\n"
                "<function=hallucinated_tool>\n"
@@ -4475,6 +4475,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
+        // allowed_tools restricts the tool set, so grammar stays enabled even when tool_grammar=OFF
         {
             common_chat_tool_choice restricted_auto;
             restricted_auto.mode    = COMMON_CHAT_TOOL_CHOICE_AUTO;
@@ -4482,16 +4483,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
             tst.test(
                    "<tool_call>\n"
-                   "<function=hallucinated_tool>\n"
-                   "<parameter=x>\n7\n</parameter>\n"
+                   "<function=special_function>\n"
+                   "<parameter=arg1>\n7\n</parameter>\n"
                    "</function>\n"
                    "</tool_call>")
                 .tools({ special_function_tool, python_tool })
                 .tool_choice(restricted_auto)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-                .expect_no_grammar()
+                .expect_grammar()
                 .expect_tool_calls({
-                    { "hallucinated_tool", R"({"x": 7})", {} },
+                    { "special_function", R"({"arg1": 7})", {} },
                 })
                 .run();
         }
