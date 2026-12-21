@@ -4425,7 +4425,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("Hello, world!\nWhat's up?")
             .run();
 
-        // tool_grammar=OFF tests: no grammar attached when tool_choice=auto and no strict tool
+        // tool_grammar=OFF tests: no grammar attached when tool_choice=auto, parallel_tool_calls=true, and no strict tool
         // Interleaved optional before required, missing required param, and extra undeclared params
         tst.test(
                "<tool_call>\n"
@@ -4437,6 +4437,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "</function>\n"
                "</tool_call>")
             .tools({ tool_2req_4opt })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_tool_calls({
@@ -4450,6 +4451,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "<parameter=arg1>not_a_number</parameter>"
                "</function></tool_call>")
             .tools({ special_function_tool })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_tool_calls({
@@ -4468,6 +4470,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "</function>\n"
                "</tool_call>")
             .tools({ special_function_tool })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_tool_calls({
@@ -4488,6 +4491,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                    "</function>\n"
                    "</tool_call>")
                 .tools({ special_function_tool, python_tool })
+                .parallel_tool_calls(true)
                 .tool_choice(restricted_auto)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
                 .expect_grammar()
@@ -4495,6 +4499,61 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                     { "special_function", R"({"arg1": 7})", {} },
                 })
                 .run();
+        }
+
+        // parallel_tool_calls=false enables grammar even when tool_grammar=OFF, while keeping non-strict tools loose
+        {
+            tst.test(
+                   "<tool_call>\n"
+                   "<function=tool_2req_4opt>\n"
+                   "<parameter=opt2>\n200\n</parameter>\n"
+                   "<parameter=req1>\nhello\n</parameter>\n"
+                   "</function>\n"
+                   "</tool_call>")
+                .tools({ tool_2req_4opt })
+                .parallel_tool_calls(false)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_grammar()
+                .expect_tool_calls({
+                    { "tool_2req_4opt", R"({"opt2": 200, "req1": "hello"})", {} },
+                })
+                .run();
+
+            auto tmpls = read_templates("models/templates/Qwen3-Coder.jinja");
+            common_peg_tokens specials;
+            llama_token id = FAKE_TEXT_TOKEN + 1;
+            for (const auto & piece : qwen3_coder_specials) {
+                specials.ids.emplace(piece, id);
+                specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+                id++;
+            }
+            common_chat_templates_set_specials(tmpls.get(), specials);
+
+            common_chat_templates_inputs inputs;
+            inputs.messages              = { message_user };
+            inputs.tools                 = { tool_2req_4opt };
+            inputs.parallel_tool_calls   = false;
+            inputs.tool_grammar          = COMMON_TOOL_GRAMMAR_OFF;
+            inputs.add_generation_prompt = true;
+            auto chat = common_chat_templates_apply(tmpls.get(), inputs);
+            assert_equals(false, chat.grammar.empty());
+
+            auto grammar = build_grammar(chat.grammar);
+            GGML_ASSERT(grammar != nullptr);
+
+            const std::string two_calls =
+                "<tool_call>\n"
+                "<function=tool_2req_4opt>\n"
+                "<parameter=opt2>\n200\n</parameter>\n"
+                "</function>\n"
+                "</tool_call>\n"
+                "<tool_call>\n"
+                "<function=tool_2req_4opt>\n"
+                "<parameter=req1>\nhello\n</parameter>\n"
+                "</function>\n"
+                "</tool_call>";
+            auto two_result = match_string_detailed(fake_tokenize(specials, two_calls), grammar.get());
+            assert_equals(false, two_result.success);
         }
 
         // Bare <function=...> without <tool_call> for an undeclared tool on Qwen3-Coder when grammar is off
@@ -4505,6 +4564,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "</function>\n"
                "</tool_call>")
             .tools({ special_function_tool })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_content("Let me call it.")
@@ -4516,6 +4576,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Prose mentioning <function=foo> without a valid tool call stays plain content
         tst.test("Check <function=foo> in docs.")
             .tools({ special_function_tool })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_content("Check <function=foo> in docs.")
@@ -4547,6 +4608,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                    "</function>\n"
                    "</tool_call>")
                 .tools({ py_tool })
+                .parallel_tool_calls(true)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
                 .expect_no_grammar()
                 .expect_tool_calls({
@@ -4562,6 +4624,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                    "</function>\n"
                    "</tool_call>")
                 .tools({ py_tool })
+                .parallel_tool_calls(true)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
                 .expect_no_grammar()
                 .expect_tool_calls({
@@ -4573,6 +4636,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Prose mentioning <tool_call> without a valid call stays plain content when grammar is off
         tst.test("Use <tool_call> tags to invoke tools.")
             .tools({ special_function_tool })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_content("Use <tool_call> tags to invoke tools.")
@@ -4587,6 +4651,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "</tool_call>\n"
                "All done!")
             .tools({ special_function_tool })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_content("All done!")
@@ -4601,6 +4666,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "<parameter=arg1>\n1\n</parameter>\n"
                "</function>")
             .tools({ special_function_tool })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .expect_no_grammar()
             .expect_tool_calls({
@@ -4617,6 +4683,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "</function>\n"
                "</tool_call>")
             .tools({ tool_2req_4opt })
+            .parallel_tool_calls(true)
             .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
             .expect_grammar()
@@ -4646,6 +4713,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                    "</function>\n"
                    "</tool_call>")
                 .tools({ strict_tool, loose_tool })
+                .parallel_tool_calls(true)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
                 .expect_grammar()
                 .expect_tool_calls({
@@ -4662,6 +4730,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                    "</function>\n"
                    "</tool_call>")
                 .tools({ strict_tool, loose_tool })
+                .parallel_tool_calls(true)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
                 .expect_grammar()
                 .expect_tool_calls({
@@ -4683,6 +4752,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             common_chat_templates_inputs inputs;
             inputs.messages              = { message_user };
             inputs.tools                 = { strict_tool, loose_tool };
+            inputs.parallel_tool_calls   = true;
             inputs.tool_grammar          = COMMON_TOOL_GRAMMAR_OFF;
             inputs.add_generation_prompt = true;
             auto chat = common_chat_templates_apply(tmpls.get(), inputs);
