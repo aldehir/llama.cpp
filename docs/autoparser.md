@@ -13,8 +13,8 @@ The unified auto-parser uses a pure differential, compositional approach (inspir
 
 **Analysis + Parser Building in Two Steps**:
 
-1. `autoparser::autoparser tmpl_analysis(tmpl)` — runs all differential comparisons and populates the analysis structs
-2. `autoparser::peg_generator::generate_parser(tmpl, generation_params, tmpl_analysis)` — uses the analysis to build a PEG parser and optional GBNF grammar
+1. `autoparser::autoparser tmpl_analysis; tmpl_analysis.analyze_template(tmpl)` — runs all differential comparisons and populates the analysis structs
+2. `autoparser::peg_generator::generate_parser(tmpl, common_chat_generation_params, tmpl_analysis)` — uses the analysis to build a PEG parser and optional GBNF grammar
 
 ## Data Structures
 
@@ -241,7 +241,7 @@ common_chat_params (prompt, parser, grammar, triggers, preserved_tokens)
 
 ## Entry Point
 
-The auto-parser is invoked in [common/chat.cpp:1280-1310](common/chat.cpp#L1280-L1310) in `common_chat_templates_apply_jinja`. A few specialized templates are handled first (Ministral/Magistral Large 3, GPT-OSS with `<|channel|>`, Functionary v3.2 with `>>>all`), then the auto-parser handles everything else via `autoparser::autoparser` + `peg_generator::generate_parser`.
+The auto-parser is encapsulated as a `common_chat_dialect` (`common_chat_dialect_autoparser` in `common/chat-auto-parser-generator.cpp`) and selected as the fallback dialect in `common_chat_template_detect_dialect()` in [common/chat.cpp](common/chat.cpp) when no specialized dialect in `common/parsers/` matches. Its constructor runs differential analysis once per template, and its `init()` delegates to `autoparser::peg_generator::generate_parser()`.
 
 ## Algorithm Details
 
@@ -436,8 +436,8 @@ Each returned parser is wrapped by `wrap_for_generation_prompt()`, which prepend
 
 | File                                      | Purpose                                                                         |
 |-------------------------------------------|---------------------------------------------------------------------------------|
-| `common/chat-auto-parser.h`               | All analysis structs, enums, `autoparser`, `peg_generator`, `generation_params` |
-| `common/chat-auto-parser-generator.cpp`   | Parser generator: `generate_parser()` and `build_parser()` methods              |
+| `common/chat-auto-parser.h`               | All analysis structs, enums, `autoparser`, `peg_generator`                      |
+| `common/chat-auto-parser-generator.cpp`   | Parser generator (`generate_parser()`, `build_parser()`) and `autoparser_dialect` |
 | `common/chat-diff-analyzer.cpp`           | Differential analysis implementation and workarounds                            |
 | `common/chat-auto-parser-helpers.h/cpp`   | `calculate_diff_split()`, `segmentize_markers()`, `compare_variants()`,         |
 |                                           | `wrap_for_generation_prompt()`, string helpers                                  |

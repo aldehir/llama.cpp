@@ -1,8 +1,6 @@
 #pragma once
 
 #include "chat.h"
-#include "chat-auto-parser.h"
-#include "chat-auto-parser-helpers.h"
 #include "chat-peg-parser.h"
 #include "common.h"
 #include "ggml.h"
@@ -26,7 +24,7 @@ void foreach_parameter(const json & function, const std::function<void(size_t, c
 // render a template; the override arguments let a parser feed in messages, tools or context it has rewritten
 common_chat_prompt common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs,
+    const common_chat_generation_params & inputs,
     const std::optional<json> & messages_override = std::nullopt,
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
@@ -34,7 +32,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 // the suffix a template appends when add_generation_prompt is set
 std::string common_chat_template_generation_prompt_impl(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs,
+    const common_chat_generation_params & inputs,
     const std::optional<json> & messages_override = std::nullopt,
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
@@ -84,3 +82,5 @@ std::unique_ptr<common_chat_dialect> common_chat_dialect_olala(const common_chat
 std::unique_ptr<common_chat_dialect> common_chat_dialect_qwen3_coder(const common_chat_template & tmpl);
 
 std::unique_ptr<common_chat_dialect> common_chat_dialect_translate_gemma(const common_chat_template & tmpl);
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_autoparser(const common_chat_template & tmpl);
