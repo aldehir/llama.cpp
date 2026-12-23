@@ -7,12 +7,12 @@ struct qwen3_coder_dialect final : common_chat_dialect {
 
     common_chat_params init(
             const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const override;
+            const common_chat_generation_params & inputs) const override;
 };
 
 common_chat_params qwen3_coder_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) const {
+        const common_chat_generation_params & inputs) const {
     common_chat_params data;
 
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
@@ -34,7 +34,7 @@ common_chat_params qwen3_coder_dialect::init(
     // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
     bool compact_think = false;
     if (supports_reasoning) {
-        autoparser::generation_params probe;
+        common_chat_generation_params probe;
         probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
         probe.add_generation_prompt = true;
         probe.enable_thinking       = false;

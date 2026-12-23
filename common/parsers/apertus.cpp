@@ -62,12 +62,12 @@ struct apertus_1_5_dialect final : common_chat_dialect {
 
     common_chat_params init(
             const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const override;
+            const common_chat_generation_params & inputs) const override;
 };
 
 common_chat_params apertus_1_5_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) const {
+        const common_chat_generation_params & inputs) const {
     static const std::string ASSISTANT_START = "<|assistant_start|>";
     static const std::string INNER_START     = "<|inner_prefix|>";
     static const std::string INNER_END       = "<|inner_suffix|>";

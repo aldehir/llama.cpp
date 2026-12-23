@@ -1,7 +1,5 @@
 #include "chat.h"
 
-#include "chat-auto-parser-helpers.h"
-#include "chat-auto-parser.h"
 #include "chat-peg-parser.h"
 #include "chat-tts-norm.h"
 #include "common.h"
@@ -1276,7 +1274,7 @@ static void chat_mark_media(const jinja::value & val, const std::vector<std::str
 
 common_chat_prompt common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs,
+    const common_chat_generation_params & inputs,
     const std::optional<json> & messages_override,
     const std::optional<json> & tools_override,
     const std::optional<json> & additional_context) {
@@ -1355,18 +1353,18 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 
 common_chat_prompt common_chat_template_direct_apply(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs) {
+    const common_chat_generation_params & inputs) {
     return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
 }
 
 std::string common_chat_template_generation_prompt_impl(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs,
+    const common_chat_generation_params & inputs,
     const std::optional<json> & messages_override,
     const std::optional<json> & tools_override,
     const std::optional<json> & additional_context) {
 
-    autoparser::generation_params params = inputs;
+    common_chat_generation_params params = inputs;
     params.add_generation_prompt = false;
     params.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
     std::string no_gen_prompt    = common_chat_template_direct_apply_impl(tmpl, params, messages_override, tools_override, additional_context).str();
@@ -1383,7 +1381,7 @@ std::string common_chat_template_generation_prompt_impl(
 
 std::string common_chat_template_generation_prompt(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs) {
+    const common_chat_generation_params & inputs) {
     return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
 }
 
@@ -1446,6 +1444,18 @@ static void func_args_not_string(json & messages) {
     }
 }
 
+static std::string trim_whitespace(const std::string & str) {
+    size_t start = 0;
+    while (start < str.size() && std::isspace(static_cast<unsigned char>(str[start]))) {
+        start++;
+    }
+    size_t end = str.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(str[end - 1]))) {
+        end--;
+    }
+    return str.substr(start, end - start);
+}
+
 // Trim leading/trailing whitespace from message contents before rendering. This
 // has to run on the messages (not on the rendered JSON) because templates with
 // string-only content caps concatenate typed content parts into a single string
@@ -1502,7 +1512,7 @@ static json common_chat_extra_context() {
     return ctx;
 }
 
-// Pick the dedicated dialect for a template, or null for the autoparser.
+// Pick the dialect for a template, falling back to the differential autoparser.
 // Order matters: the first match wins, and later checks assume the earlier ones did not match.
 static std::unique_ptr<common_chat_dialect> common_chat_template_detect_dialect(const common_chat_template & tmpl) {
     using common_chat_dialect_fn = std::unique_ptr<common_chat_dialect> (*)(const common_chat_template &);
@@ -1540,7 +1550,7 @@ static std::unique_ptr<common_chat_dialect> common_chat_template_detect_dialect(
         }
     }
 
-    return nullptr;
+    return common_chat_dialect_autoparser(tmpl);
 }
 
 common_chat_template::common_chat_template(const std::string & src, const std::string & bos_token, const std::string & eos_token) {
@@ -1556,20 +1566,7 @@ common_chat_template::common_chat_template(const std::string & src, const std::s
     // LOG_INF("%s: caps:\n%s\n", __func__, this->caps.to_string().c_str());
 
     this->dialect = common_chat_template_detect_dialect(*this);
-    if (this->dialect) {
-        this->dialect->adjust_caps(this->caps);
-        return;
-    }
-
-    // The analysis depends only on the template, so run it once here instead of on every apply.
-    // A failure is kept for apply to report, so a bad template still loads like it did before.
-    try {
-        analysis = std::make_unique<autoparser::autoparser>();
-        analysis->analyze_template(*this);
-    } catch (const std::exception & e) {
-        analysis.reset();
-        analysis_error = e.what();
-    }
+    this->dialect->adjust_caps(this->caps);
 }
 
 common_chat_template::~common_chat_template() = default;
@@ -1578,7 +1575,7 @@ common_chat_template & common_chat_template::operator=(common_chat_template &&) 
 
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                             const struct common_chat_templates_inputs & inputs) {
-    autoparser::generation_params params;
+    common_chat_generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
     const auto & tmpl =
         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
@@ -1688,45 +1685,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         params.tool_choice.apply_prompt_hint(params.messages);
     }
 
-    if (tmpl.dialect) {
-        auto data = tmpl.dialect->init(tmpl, params);
-        data.dialect = tmpl.dialect->name();
-        return data;
-    }
-
-    if (!tmpl.analysis) {
-        throw std::invalid_argument("Unable to generate parser for this template. Automatic parser generation failed: " + tmpl.analysis_error);
-    }
-
-    try {
-        LOG_DBG("%s: using differential autoparser\n", __func__);
-        const auto & autoparser = *tmpl.analysis;
-        auto auto_params = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
-
-        common_chat_msg_delimiters delimiters;
-        if (!autoparser.assistant_start.empty()) {
-            delimiters.add(COMMON_CHAT_ROLE_ASSISTANT, autoparser.assistant_start);
-        }
-        if (!autoparser.user_start.empty()) {
-            delimiters.add(COMMON_CHAT_ROLE_USER, autoparser.user_start);
-        }
-
-        auto_params.message_delimiters = std::move(delimiters);
-
-        auto_params.supports_thinking = autoparser.reasoning.mode != autoparser::reasoning_mode::NONE;
-        if (auto_params.supports_thinking) {
-            auto_params.thinking_start_tag = trim_whitespace(autoparser.reasoning.start);
-            auto end_tag = trim_whitespace(autoparser.reasoning.end);
-            if (!end_tag.empty()) {
-                auto_params.thinking_end_tags = {std::move(end_tag)};
-            }
-        }
-        const auto & arena = auto_params.parser;
-        LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.c_str());
-        return auto_params;
-    } catch (const std::exception & e) {
-        throw std::invalid_argument(std::string("Unable to generate parser for this template. Automatic parser generation failed: ") + e.what());
-    }
+    GGML_ASSERT(tmpl.dialect != nullptr);
+    auto data = tmpl.dialect->init(tmpl, params);
+    data.dialect = tmpl.dialect->name();
+    return data;
 }
 
 // Legacy template route (adhoc C++ implementation of known templates), forward to llama_chat_apply_template.

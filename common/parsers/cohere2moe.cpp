@@ -23,12 +23,12 @@ struct cohere2moe_dialect final : common_chat_dialect {
 
     common_chat_params init(
             const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const override;
+            const common_chat_generation_params & inputs) const override;
 };
 
 common_chat_params cohere2moe_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) const {
+        const common_chat_generation_params & inputs) const {
     common_chat_params data;
 
     const std::string TURN_START    = "<|START_OF_TURN_TOKEN|>";

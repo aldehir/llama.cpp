@@ -11,12 +11,12 @@ struct gpt_oss_dialect final : common_chat_dialect {
 
     common_chat_params init(
             const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const override;
+            const common_chat_generation_params & inputs) const override;
 };
 
 common_chat_params gpt_oss_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) const {
+        const common_chat_generation_params & inputs) const {
     common_chat_params data;
 
     // Copy reasoning to the "thinking" field as expected by the gpt-oss template
