@@ -980,27 +980,44 @@ static const common_peg_arena & default_peg_arena() {
 
 common_chat_parser::common_chat_parser(common_peg_arena arena, common_chat_ast_mapper mapper) :
     arena_(arena.empty() ? default_peg_arena() : std::move(arena)),
-    mapper_(std::move(mapper)) {}
+    mapper_(std::move(mapper)) {
+    ctx_.incremental = true;
+}
 
 common_chat_parse_result common_chat_parser::parse(const common_chat_input & input,
                                                    bool                      is_partial,
                                                    bool                      debug) {
-    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
-    if (!is_partial) {
-        flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+    if (fed_ > input.size()) {
+        ctx_             = common_peg_parse_context();
+        ctx_.incremental = true;
+        fed_             = 0;
     }
-    if (debug) {
-        flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
+    if (fed_ < input.size()) {
+        auto delta = std::string_view(input.text).substr(fed_);
+        if (input.tokens.empty()) {
+            ctx_.append(delta);
+        } else {
+            GGML_ASSERT(input.tokens.size() == input.size());
+            ctx_.append(delta, input.tokens.data() + fed_, delta.size());
+        }
+        fed_ = input.size();
     }
 
-    common_peg_parse_context ctx(input.text, input.tokens, flags);
-    auto parse_result = arena_.parse(ctx);
+    ctx_.flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    if (!is_partial) {
+        ctx_.flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+    }
+    if (debug) {
+        ctx_.flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
+    }
+
+    auto parse_result = arena_.parse(ctx_);
 
     auto map_ast = [&](common_chat_msg & msg) {
         if (mapper_) {
-            mapper_(msg, ctx.ast, parse_result);
+            mapper_(msg, ctx_.ast, parse_result);
         } else {
-            common_chat_peg_mapper(msg).from_ast(ctx.ast, parse_result);
+            common_chat_peg_mapper(msg).from_ast(ctx_.ast, parse_result);
         }
     };
 
@@ -1012,8 +1029,8 @@ common_chat_parse_result common_chat_parser::parse(const common_chat_input & inp
             msg.role = "assistant";
             map_ast(msg);
 
-            if (ctx.is_debug()) {
-                fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
+            if (ctx_.is_debug()) {
+                fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx_.ast.dump().c_str());
                 fflush(stderr);
             }
             return { std::move(msg), true, 0 };
@@ -1025,8 +1042,8 @@ common_chat_parse_result common_chat_parser::parse(const common_chat_input & inp
     msg.role = "assistant";
     map_ast(msg);
 
-    if (ctx.is_debug()) {
-        fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
+    if (ctx_.is_debug()) {
+        fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx_.ast.dump().c_str());
         fflush(stderr);
     }
 
