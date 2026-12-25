@@ -364,8 +364,10 @@ class common_chat_parser {
                                    bool                      debug = false);
 
   private:
-    common_peg_arena       arena_;
-    common_chat_ast_mapper mapper_;
+    common_peg_arena         arena_;
+    common_chat_ast_mapper   mapper_;
+    common_peg_parse_context ctx_;
+    size_t                   fed_ = 0;
 };
 
 // Check if the template supplied via "--chat-template" is supported or not. Returns true if it's valid
