@@ -24,11 +24,6 @@ struct common_chat_dialect;
 struct common_chat_params;
 class common_chat_session;
 
-namespace autoparser {
-struct generation_params;
-struct autoparser;
-}  // namespace autoparser
-
 struct common_chat_tool_call {
     std::string name;
     std::string arguments;
@@ -60,17 +55,12 @@ struct common_chat_template {
     std::string eos_tok;
     std::string src;
     chat_template_caps caps;
-    // Dedicated dialect picked once from the template, null when the differential autoparser is used
+    // Dialect picked once from the template (specialized or autoparser)
     std::unique_ptr<common_chat_dialect> dialect;
-
-    // Differential analysis, run once here when there is no dedicated dialect. Null when there
-    // is one, or when the analysis failed, in which case analysis_error says why.
-    std::unique_ptr<autoparser::autoparser> analysis;
-    std::string analysis_error;
 
     common_chat_template(const std::string & src, const std::string & bos_token, const std::string & eos_token);
 
-    // autoparser is incomplete here, so these are defined where it is complete
+    // common_chat_dialect is incomplete here, so these are defined where it is complete
     ~common_chat_template();
     common_chat_template(common_chat_template &&);
     common_chat_template & operator=(common_chat_template &&);
@@ -408,6 +398,36 @@ std::string common_chat_format_example(const struct common_chat_templates *     
 
 constexpr const char * COMMON_CHAT_DIALECT_CONTENT_ONLY = "Content-only";
 
+struct common_chat_generation_params {
+    common_json                           messages;
+    common_json                           tools;
+    common_chat_tool_choice               tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_json                           json_schema;
+    bool                                  parallel_tool_calls = true;
+    common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
+    bool                                  stream              = true;
+    std::string                           grammar;
+    bool                                  add_generation_prompt  = false;
+    common_chat_continuation              continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+    common_chat_msg                       continue_msg;
+    bool                                  enable_thinking        = true;
+    std::chrono::system_clock::time_point now                    = std::chrono::system_clock::now();
+    common_json                           extra_context;
+    bool                                  add_bos       = false;
+    bool                                  add_eos       = false;
+    bool                                  is_inference  = true;
+    bool                                  add_inference = false;
+    bool                                  mark_input    = true; // whether to mark input strings in the jinja context
+    common_peg_tokens                     specials;
+
+    // texts of the media_marker parts, the renderer marks them with COMMON_CHAT_MARK_MEDIA
+    std::vector<std::string> media_markers;
+
+    bool has_continuation() const {
+        return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();
+    }
+};
+
 struct common_chat_params {
     std::string                         dialect = COMMON_CHAT_DIALECT_CONTENT_ONLY;
     common_chat_prompt                  prompt;
@@ -440,7 +460,7 @@ struct common_chat_params {
     common_chat_session start_session() const;
 };
 
-// Base class for dedicated chat template dialects (see common/parsers).
+// Base class for chat template dialects (specialized parsers in common/parsers and the autoparser).
 struct common_chat_dialect {
     virtual ~common_chat_dialect() = default;
 
@@ -448,7 +468,7 @@ struct common_chat_dialect {
 
     virtual common_chat_params init(
             const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const = 0;
+            const common_chat_generation_params & inputs) const = 0;
 
     // Adjusts inferred template capabilities when a template does not encode them directly.
     virtual void adjust_caps(chat_template_caps & /* caps */) const {}
@@ -509,11 +529,11 @@ common_json common_chat_templates_get_caps(const common_chat_templates * chat_te
 
 common_chat_prompt common_chat_template_direct_apply(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs);
+    const common_chat_generation_params & inputs);
 
 std::string common_chat_template_generation_prompt(
     const common_chat_template &          tmpl,
-    const autoparser::generation_params & inputs);
+    const common_chat_generation_params & inputs);
 
 
 // specialized per-task preset

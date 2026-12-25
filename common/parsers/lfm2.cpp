@@ -18,7 +18,7 @@ struct lfm2_dialect final : common_chat_dialect {
 
     common_chat_params init(
             const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const override;
+            const common_chat_generation_params & inputs) const override;
 };
 
 // LFM2/LFM2.5 parser. Tool calls are almost Python-style and parallel-capable
@@ -27,7 +27,7 @@ struct lfm2_dialect final : common_chat_dialect {
 // tool_list_tokens preserves LFM2 system tool-list markers.
 common_chat_params lfm2_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) const {
+        const common_chat_generation_params & inputs) const {
     common_chat_params data;
 
     const std::string TOOL_CALL_START = "<|tool_call_start|>";

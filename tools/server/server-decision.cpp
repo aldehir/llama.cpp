@@ -1,6 +1,6 @@
 #include "server-decision.h"
 
-#include "chat-auto-parser.h"
+#include "chat.h"
 #include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
@@ -1867,7 +1867,7 @@ void server_decision_context::fill_task_nemotron(const json & state, const serve
         constexpr const char * control_token_end   = "\xF3\xB0\x80\x81"; // U+F0001
         string_replace_all(content, control_token_start, "");
         string_replace_all(content, control_token_end, "");
-        autoparser::generation_params inputs;
+        common_chat_generation_params inputs;
         inputs.extra_context = {{"decision_content", std::move(content)}, {"decision_part", part_name}};
         const auto prompt = common_chat_template_direct_apply(*tmpl, inputs);
         for (const auto & part : prompt.parts) {
