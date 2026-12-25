@@ -410,6 +410,55 @@ void test_basic(testing & t) {
         });
     });
 
+    t.test("incremental packrat", [](testing & t) {
+        t.test("byte-by-byte parse matches fresh parse across until, string, chars, and rebase", [](testing & t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) {
+                auto body = p.tag("body", p.until("</end>")) + p.literal("</end>");
+                auto str  = p.literal("\"") + p.tag("str", p.string_content('"')) + p.literal("\"");
+                auto nums = p.zero_or_more(p.space() + p.tag("num", p.chars("0-9", 1, -1)));
+                return body + str + nums + p.tag("tail", p.rest());
+            });
+
+            // Long enough to force std::string reallocation and exercise AST rebasing
+            const std::string full =
+                std::string(40, 'a') + "\xFF\xE4\xBD\xA0</en>ok</end>"
+                "\"hi\\u0041\\\"\\n\xE4\xB8\x96\" 12 345 rest\x80\xE4\xBD\xA0";
+
+            common_peg_parse_context inc_ctx;
+            inc_ctx.incremental = true;
+
+            for (size_t len = 1; len <= full.size(); len++) {
+                const bool is_final = (len == full.size());
+                const auto flags = is_final ? (COMMON_PEG_PARSE_FLAG_LENIENT | COMMON_PEG_PARSE_FLAG_COMPLETE)
+                                            : COMMON_PEG_PARSE_FLAG_LENIENT;
+
+                inc_ctx.append(std::string_view(full).substr(len - 1, 1));
+                inc_ctx.flags = flags;
+                auto inc_res = parser.parse(inc_ctx);
+
+                common_peg_parse_context fresh_ctx(full.substr(0, len), flags);
+                auto fresh_res = parser.parse(fresh_ctx);
+
+                t.assert_equal("type", (int) fresh_res.type, (int) inc_res.type);
+                t.assert_equal("end", fresh_res.end, inc_res.end);
+                t.assert_equal("invalid count", fresh_res.invalid_utf8.size(), inc_res.invalid_utf8.size());
+
+                std::vector<std::string> inc_texts;
+                std::vector<std::string> fresh_texts;
+                inc_ctx.ast.visit(inc_res, [&](const common_peg_ast_node & n) {
+                    inc_texts.push_back(n.tag + ":" + n.sanitized_text());
+                });
+                fresh_ctx.ast.visit(fresh_res, [&](const common_peg_ast_node & n) {
+                    fresh_texts.push_back(n.tag + ":" + n.sanitized_text());
+                });
+                t.assert_equal("ast node count", fresh_texts.size(), inc_texts.size());
+                for (size_t i = 0; i < fresh_texts.size(); i++) {
+                    t.assert_equal("ast text", fresh_texts[i], inc_texts[i]);
+                }
+            }
+        });
+    });
+
     t.test("recursive rules", [](testing &t) {
         // Test simple number
         t.test("simple_number", [](testing &t) {
