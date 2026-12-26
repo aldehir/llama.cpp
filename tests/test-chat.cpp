@@ -1351,121 +1351,56 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         const auto & gen_prompt = sampling.generation_prompt;
         std::string full_input = gen_prompt + tc.input;
 
-        // Determine whether the reasoning-budget sampler path applies: tool-call grammar
-        // with all WORD triggers and thinking tags present. In production, the reasoning
-        // budget sampler inhibits grammar application while inside thinking blocks —
-        // triggers inside <think>...</think> are suppressed.
-        bool use_reasoning_budget_path = false;
-        if (sampling.grammar_lazy && !chat.thinking_end_tags.empty()) {
-            use_reasoning_budget_path = true;
-            for (const auto & trigger : sampling.grammar_triggers) {
-                if (trigger.type != COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
-                    use_reasoning_budget_path = false;
-                    break;
-                }
-            }
-        }
-
         // Find the earliest trigger position to determine the constrained portion
         auto earliest_trigger_pos = std::string::npos;
-
-        if (use_reasoning_budget_path) {
-            // Reasoning-budget path: simulate thinking-aware trigger detection.
-            // Walk through full_input tracking thinking state; only match triggers
-            // when outside thinking blocks.
-            const auto & think_start = chat.thinking_start_tag;
-            const auto & think_ends  = chat.thinking_end_tags;
-
-            bool in_thinking = false;
-            for (size_t i = 0; i < full_input.size(); ++i) {
-                if (!in_thinking && !think_start.empty()
-                        && full_input.compare(i, think_start.size(), think_start) == 0) {
-                    in_thinking = true;
-                    i += think_start.size() - 1;
-                    continue;
-                }
-                if (in_thinking) {
-                    for (const auto & think_end : think_ends) {
-                        if (full_input.compare(i, think_end.size(), think_end) == 0) {
-                            in_thinking = false;
-                            i += think_end.size() - 1;
-                            break;
-                        }
+        for (const auto & trigger : sampling.grammar_triggers) {
+            size_t      pos = std::string::npos;
+            std::smatch match;
+            switch (trigger.type) {
+                case COMMON_GRAMMAR_TRIGGER_TYPE_WORD:
+                    {
+                        const auto & word = trigger.value;
+                        pos               = full_input.find(word);
+                        break;
                     }
-                    continue;
-                }
-                // Outside thinking — check if any trigger word starts here
-                for (const auto & trigger : sampling.grammar_triggers) {
-                    if (full_input.compare(i, trigger.value.size(), trigger.value) == 0) {
-                        if (earliest_trigger_pos == std::string::npos || i < earliest_trigger_pos) {
-                            earliest_trigger_pos = i;
+                case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
+                    {
+                        const auto & compiled = std::regex(trigger.value);
+                        if (std::regex_search(full_input, match, compiled)) {
+                            pos = match.position(compiled.mark_count());
                         }
+                        break;
                     }
-                }
-                if (earliest_trigger_pos != std::string::npos) {
-                    break;  // found the earliest
-                }
-            }
-
-            // If the reasoning-budget path found no trigger outside thinking but the test
-            // expects tool calls, this template nests tool calls inside thinking
-            // blocks (e.g. Kimi). Fall back to the legacy path for this case.
-            if (earliest_trigger_pos == std::string::npos && !tc.expect.tool_calls.empty()) {
-                use_reasoning_budget_path = false;
-            }
-        }
-
-        if (!use_reasoning_budget_path) {
-            // Legacy path: find triggers without thinking-awareness
-            for (const auto & trigger : sampling.grammar_triggers) {
-                size_t      pos = std::string::npos;
-                std::smatch match;
-                switch (trigger.type) {
-                    case COMMON_GRAMMAR_TRIGGER_TYPE_WORD:
-                        {
-                            const auto & word = trigger.value;
-                            pos               = full_input.find(word);
-                            break;
-                        }
-                    case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
-                        {
-                            const auto & compiled = std::regex(trigger.value);
-                            if (std::regex_search(full_input, match, compiled)) {
-                                pos = match.position(compiled.mark_count());
-                            }
-                            break;
-                        }
-                    case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL:
-                        {
-                            // In production, PATTERN_FULL triggers are checked against
-                            // the text generated so far, growing token by token. Simulate
-                            // by trying every prefix of full_input.
-                            const auto & compiled = std::regex(trigger.value);
-                            for (size_t end = gen_prompt.size(); end <= full_input.size(); ++end) {
-                                std::string prefix = full_input.substr(0, end);
-                                if (std::regex_match(prefix, match, compiled)) {
-                                    pos = std::string::npos;
-                                    for (size_t gi = 1; gi < match.size(); ++gi) {
-                                        if (match[gi].length() > 0) {
-                                            pos = match.position(gi);
-                                            break;
-                                        }
+                case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL:
+                    {
+                        // In production, PATTERN_FULL triggers are checked against
+                        // the text generated so far, growing token by token. Simulate
+                        // by trying every prefix of full_input.
+                        const auto & compiled = std::regex(trigger.value);
+                        for (size_t end = gen_prompt.size(); end <= full_input.size(); ++end) {
+                            std::string prefix = full_input.substr(0, end);
+                            if (std::regex_match(prefix, match, compiled)) {
+                                pos = std::string::npos;
+                                for (size_t gi = 1; gi < match.size(); ++gi) {
+                                    if (match[gi].length() > 0) {
+                                        pos = match.position(gi);
+                                        break;
                                     }
-                                    if (pos == std::string::npos) {
-                                        pos = match.position(0);
-                                    }
-                                    break;
                                 }
+                                if (pos == std::string::npos) {
+                                    pos = match.position(0);
+                                }
+                                break;
                             }
-                            break;
                         }
-                    default:
-                        throw std::runtime_error("Unknown trigger type");
-                }
-                if (pos != std::string::npos) {
-                    if (earliest_trigger_pos == std::string::npos || pos < earliest_trigger_pos) {
-                        earliest_trigger_pos = pos;
+                        break;
                     }
+                default:
+                    throw std::runtime_error("Unknown trigger type");
+            }
+            if (pos != std::string::npos) {
+                if (earliest_trigger_pos == std::string::npos || pos < earliest_trigger_pos) {
+                    earliest_trigger_pos = pos;
                 }
             }
         }
@@ -6600,17 +6535,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             ))
             .run();
 
-        // Fake tool call marker inside reasoning is not parsed as a call
-        tst.test("<think>Let me think about <|tool_call_start|>[special_function(arg1=1)]<|tool_call_end|> hmm</think>"
-                 "<|tool_call_start|>[special_function(arg1=1)]<|tool_call_end|>")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .tools({ special_function_tool })
-            .expect_reasoning("Let me think about <|tool_call_start|>[special_function(arg1=1)]<|tool_call_end|> hmm")
-            .expect_tool_calls({
-                { "special_function", R"({"arg1": 1})", {} },
-            })
-            .run();
-
         // enable_thinking=false still captures emitted reasoning
         tst.test("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
             .enable_thinking(false)
@@ -6726,19 +6650,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(simple_assist_msg("", "", "empty_args_no_schema", "{}"))
             .run();
 
-        // fake tool call marker in reasoning
-        tst.test(
-               "Let me think about <tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 2}}</tool_call> hmm\n</think>\n\n"
-               "<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}</tool_call>")
-            .enable_thinking(true)
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .tools({ special_function_tool })
-            .expect_reasoning("Let me think about <tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 2}}</tool_call> hmm")
-            .expect_tool_calls({
-                { "special_function", R"({"arg1": 1})", {} },
-            })
-            .run();
-
         // Continuation tests
         tst.test("world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
@@ -6789,15 +6700,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
             .expect_content(R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
-            .run();
-
-        tst.test(R"(<|inner_prefix|>Explain <|tools_prefix|> literally.<|inner_suffix|>Done.)")
-            .tools({ special_function_tool })
-            .enable_thinking(true)
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect_reasoning("Explain <|tools_prefix|> literally.")
-            .expect_content("Done.")
-            .expect_reconstruction()
             .run();
 
         for (const auto choice : { COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_REQUIRED }) {
