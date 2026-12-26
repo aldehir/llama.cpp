@@ -2,91 +2,191 @@
 
 namespace {
 
-struct xml_tool_builder {
+using parser = common_peg_parser;
+
+constexpr const char * GEN_PREFIX = "<|im_start|>assistant\n";
+
+struct qwen3_coder_parser_builder {
     common_chat_peg_builder &             p;
     const common_chat_generation_params & inputs;
+    bool                                  supports_reasoning;
     bool                                  allow_bare_function;
 
-    common_peg_parser build(const common_peg_parser & reasoning, bool constrained) {
-        return constrained ? build_constrained(reasoning) : build_unconstrained(reasoning);
+    parser build(bool constrained) {
+        if (inputs.has_response_format()) {
+            return build_response_format();
+        }
+        if (inputs.has_active_tools()) {
+            return constrained ? build_tools_constrained() : build_tools_unconstrained();
+        }
+        return start() + (reasoning() << p.content(p.rest()));
     }
 
   private:
+    bool extract_reasoning() const {
+        return inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    }
+
+    parser think_open()      { return p.token("<think>"); }
+    parser think_close()     { return p.token("</think>"); }
+    parser tool_call_open()  { return p.token("<tool_call>"); }
+    parser tool_call_close() { return p.token("</tool_call>"); }
+
+    parser start() {
+        return p.rule("start", [&]() {
+            return p.literal(GEN_PREFIX);
+        });
+    }
+
+    // The template strips the newline before </think>, so leave it out of the reasoning.
+    parser think_end() {
+        return (p.literal("\n") + think_close()) | think_close();
+    }
+
+    parser thought() {
+        return p.rule("reasoning", [&]() {
+            auto end   = think_end();
+            auto body  = p.until(end | tool_call_open());
+            auto close = end | p.peek(tool_call_open());
+            return think_open() + p.space() + (extract_reasoning() ? p.reasoning(body) : body) + close;
+        });
+    }
+
+    parser reasoning() {
+        if (!supports_reasoning || !extract_reasoning()) {
+            return p.eps();
+        }
+        return p.optional(thought());
+    }
+
+    parser build_response_format() {
+        // The answer must be bare JSON, so the think block is consumed even when it is not extracted.
+        auto think           = supports_reasoning ? p.optional(thought()) : p.eps();
+        auto response_format = p.rule("response-format", [&]() {
+            return p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+        });
+        return start() + (think << response_format);
+    }
+
     // Grammar-constrained framing: exact <tool_call> delimiters, closed set of allowed tools,
     // required/parallel constraints enforced by the sampler, and per-tool strict vs. loose bodies.
-    common_peg_parser build_constrained(const common_peg_parser & reasoning) {
-        auto min_calls   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
-        auto more        = inputs.parallel_tool_calls ? p.zero_or_more(p.ref("tool-call")) : p.eps();
-        auto tc_lead     = p.literal("\n");
-        auto tc_close    = p.token("</tool_call>");
-        auto starts      = p.token("<tool_call>");
-        auto tool_calls  = p.choice();
-        auto tool_choice = p.choice();
+    parser build_tools_constrained() {
+        auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+        auto more       = inputs.parallel_tool_calls ? p.zero_or_more(tool_call_constrained()) : p.eps();
+        auto starts     = tool_call_open();
+        auto tool_calls = p.choice();
 
-        common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
-            const auto & function = tool.at("function");
-            std::string  name     = function.at("name");
+        if (allow_bare_function) {
+            common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
+                const auto &      function = tool.at("function");
+                const std::string name     = function.at("name");
 
-            auto opener = func_open(p.literal(name));
-            auto body   = inputs.is_tool_strict(tool_index)
-                ? strict_tool_body(tool_index, function)
-                : loose_tool_body(function);
+                auto opener = func_open(p.literal(name));
+                auto body   = tool_body_constrained(tool_index, function);
 
-            tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(opener + body));
-
-            if (allow_bare_function) {
                 // Qwen3-Coder models sometimes omit <tool_call>, so the full <function=name> opener is also a trigger.
                 // Do not trigger on <function alone, it occurs in normal content, e.g. #include <functional>.
-                tool_calls |= p.trigger_rule("tool-calls-" + std::to_string(tool_index), opener, body + tc_close + p.space() + more);
-                starts     |= opener;
-            }
-        });
+                tool_calls |= p.trigger_rule("tool-calls-" + std::to_string(tool_index),
+                    opener, body + tool_call_close() + p.space() + more);
+                starts |= opener;
+            });
+        }
 
-        auto tool_call_body = tool_choice + tc_close + p.space();
-        p.rule("tool-call", p.token("<tool_call>") + tc_lead + tool_call_body);
+        tool_calls |= p.trigger_rule("tool-calls",
+            tool_call_open(), p.literal("\n") + tool_call_body_constrained() + more);
 
-        tool_calls |= p.trigger_rule("tool-calls", p.token("<tool_call>"), tc_lead + tool_call_body + more);
-
-        return reasoning << p.content(p.until(content_end(starts))) << p.repeat(tool_calls, min_calls, 1);
+        return start() + (reasoning() << p.content(p.until(content_end(starts))) << p.repeat(tool_calls, min_calls, 1));
     }
 
     // Unconstrained (parse-only) framing: no grammar sampler is active, so every tool is loose,
     // undeclared tools are accepted, delimiters are tolerant, and stray tags fall back to content.
-    common_peg_parser build_unconstrained(const common_peg_parser & reasoning) {
-        auto tc_close    = p.optional(p.token("</tool_call>"));
-        auto more        = p.zero_or_more(p.ref("tool-call"));
-        auto tool_choice = p.choice();
+    parser build_tools_unconstrained() {
+        auto more   = p.zero_or_more(tool_call_unconstrained());
+        auto starts = tool_call_open();
 
-        common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
-            const auto & function = tool.at("function");
-            std::string  name     = function.at("name");
-            auto         tool_p   = p.tool(func_open(p.literal(name)) + loose_tool_body(function));
-            tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_p);
+        auto tool_calls = p.rule("tool-calls", [&]() {
+            auto calls = tool_call_unconstrained() + more;
+            if (allow_bare_function) {
+                // Qwen3-Coder models sometimes omit <tool_call> and start directly with <function=...>.
+                calls = (tool_call_body_unconstrained() + more) | calls;
+            }
+            return calls;
         });
-        tool_choice |= any_tool();
-
-        auto tool_call_body = tool_choice + tc_close + p.space();
-        auto tool_call      = p.rule("tool-call", p.token("<tool_call>") + p.space() + tool_call_body);
-
-        auto starts     = p.token("<tool_call>");
-        auto tool_calls = tool_call + more;
         if (allow_bare_function) {
-            // Qwen3-Coder models sometimes omit <tool_call> and start directly with <function=...>.
-            tool_calls = (tool_choice + tc_close + p.space() + more) | tool_calls;
-            starts    |= p.literal("<function=");
+            starts |= p.literal("<function=");
         }
 
-        auto stop = content_end(starts);
+        auto text = p.content(p.until(content_end(starts)));
         auto step = ((p.literal("\n\n") | p.literal("\n") | p.eps()) + tool_calls)
                   | p.content(p.any());
-        auto body = p.content(p.until(stop))
-                  + p.zero_or_more(step + p.content(p.until(stop)));
-        return reasoning << body;
+        auto body = text + p.zero_or_more(step + text);
+        return start() + (reasoning() << body);
     }
 
-    common_peg_parser strict_tool_body(size_t tool_index, const json & function) {
-        std::vector<common_peg_parser> required_args;
-        std::vector<common_peg_parser> optional_args;
+    parser tool_body_constrained(size_t tool_index, const json & function) {
+        return p.rule("tool-" + std::to_string(tool_index) + "-body", [&]() {
+            return inputs.is_tool_strict(tool_index)
+                ? strict_tool_body(tool_index, function)
+                : loose_tool_body(function);
+        });
+    }
+
+    parser tool_choice_constrained() {
+        return p.rule("tool-choice", [&]() {
+            auto choice = p.choice();
+            common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
+                const auto &      function = tool.at("function");
+                const std::string name     = function.at("name");
+                choice |= p.rule("tool-" + std::to_string(tool_index), [&]() {
+                    return p.tool(func_open(p.literal(name)) + tool_body_constrained(tool_index, function));
+                });
+            });
+            return choice;
+        });
+    }
+
+    parser tool_call_body_constrained() {
+        return p.rule("tool-call-body", [&]() {
+            return tool_choice_constrained() + tool_call_close() + p.space();
+        });
+    }
+
+    parser tool_call_constrained() {
+        return p.rule("tool-call", [&]() {
+            return tool_call_open() + p.literal("\n") + tool_call_body_constrained();
+        });
+    }
+
+    parser tool_choice_unconstrained() {
+        return p.rule("tool-choice", [&]() {
+            auto choice = p.choice();
+            common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
+                const auto &      function = tool.at("function");
+                const std::string name     = function.at("name");
+                choice |= p.rule("tool-" + std::to_string(tool_index), [&]() {
+                    return p.tool(func_open(p.literal(name)) + loose_tool_body(function));
+                });
+            });
+            choice |= any_tool();
+            return choice;
+        });
+    }
+
+    parser tool_call_body_unconstrained() {
+        return p.rule("tool-call-body", [&]() {
+            return tool_choice_unconstrained() + p.optional(tool_call_close()) + p.space();
+        });
+    }
+
+    parser tool_call_unconstrained() {
+        return p.rule("tool-call", [&]() {
+            return tool_call_open() + p.space() + tool_call_body_unconstrained();
+        });
+    }
+
+    parser strict_tool_body(size_t tool_index, const json & function) {
+        std::vector<parser> required_args;
+        std::vector<parser> optional_args;
 
         foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
             auto rule_name = "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index);
@@ -120,7 +220,7 @@ struct xml_tool_builder {
 
     // Loose tool bodies can also appear inside a grammar-constrained request (e.g. mixed strict/loose
     // tools or tool_choice=required with --tool-grammar off), so their GBNF collapses to xml-arg-any*.
-    common_peg_parser loose_tool_body(const json & function) {
+    parser loose_tool_body(const json & function) {
         auto loose_args = p.choice();
 
         foreach_parameter(function, [&](size_t /* param_index */, const common_chat_schema_property & param, const common_chat_schema_document_ptr & /* doc */) {
@@ -145,35 +245,37 @@ struct xml_tool_builder {
         return p.space() + p.tool_args(args) + func_close_loose();
     }
 
-    common_peg_parser any_tool() {
-        auto opener = p.atomic(
-            func_open(p.chars("[^>\\r\\n]", 1, -1)) +
-            p.space() +
-            p.peek(p.literal("<parameter=") | p.literal("</function>")));
-        auto body = p.tool_args(p.zero_or_more(arg_any())) + func_close_loose();
-        return p.rule("tool-any", p.tool(opener + body));
+    parser any_tool() {
+        return p.rule("tool-any", [&]() {
+            auto opener = p.atomic(
+                func_open(p.chars("[^>\\r\\n]", 1, -1)) +
+                p.space() +
+                p.peek(p.literal("<parameter=") | p.literal("</function>")));
+            auto body = p.tool_args(p.zero_or_more(arg_any())) + func_close_loose();
+            return p.tool(opener + body);
+        });
     }
 
-    common_peg_parser func_open(const common_peg_parser & name) {
+    parser func_open(const parser & name) {
         return p.tool_open("<function=" + p.tool_name(name) + ">");
     }
 
-    common_peg_parser param_open(const common_peg_parser & name) {
+    parser param_open(const parser & name) {
         return p.tool_arg_open("<parameter=" + p.tool_arg_name(name) + ">");
     }
 
     // The templates separate content from the tool calls with one or two newlines; stop content before them.
-    common_peg_parser content_end(const common_peg_parser & starts) {
+    parser content_end(const parser & starts) {
         return (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
     }
 
-    common_peg_parser loose_typed_or_string(const common_peg_parser & typed_val) {
+    parser loose_typed_or_string(const parser & typed_val) {
         return p.gbnf(
             p.atomic(p.space() + p.tool_arg_json_value(typed_val) + p.space() + arg_close_loose()) | arg_string_loose(),
             "xml-arg-string-loose");
     }
 
-    common_peg_parser json_value_for_types(common_chat_schema::type_set types) {
+    parser json_value_for_types(common_chat_schema::type_set types) {
         auto json_value = p.choice();
         if (types.has(common_chat_schema::TYPE_OBJECT)) {
             json_value |= p.json_object() | p.python_dict();
@@ -193,13 +295,13 @@ struct xml_tool_builder {
         return json_value;
     }
 
-    common_peg_parser arg_close_strict() {
+    parser arg_close_strict() {
         return p.rule("xml-arg-close", [&]() {
             return p.tool_arg_close(p.literal("\n</parameter>\n"));
         });
     }
 
-    common_peg_parser arg_string_strict() {
+    parser arg_string_strict() {
         return p.rule("xml-arg-string", [&]() {
             auto delim     = p.literal("\n</parameter>\n");
             auto arg_close = p.tool_arg_close(delim);
@@ -209,19 +311,19 @@ struct xml_tool_builder {
         });
     }
 
-    common_peg_parser func_close_strict() {
+    parser func_close_strict() {
         return p.rule("xml-func-close", [&]() {
             return p.tool_close(p.literal("</function>\n"));
         });
     }
 
-    common_peg_parser arg_close_loose() {
+    parser arg_close_loose() {
         return p.rule("xml-arg-close-loose", [&]() {
             return p.tool_arg_close(p.literal("\n</parameter>") | p.literal("</parameter>")) + p.space();
         });
     }
 
-    common_peg_parser arg_string_loose() {
+    parser arg_string_loose() {
         return p.rule("xml-arg-string-loose", [&]() {
             auto delim     = p.literal("\n</parameter>") | p.literal("</parameter>");
             auto close_tag = p.tool_arg_close(delim);
@@ -230,20 +332,20 @@ struct xml_tool_builder {
         });
     }
 
-    common_peg_parser arg_json_loose() {
+    parser arg_json_loose() {
         return p.rule("xml-arg-json-loose", [&]() {
             return loose_typed_or_string(p.json() | p.python_or_json_value());
         });
     }
 
-    common_peg_parser arg_any() {
+    parser arg_any() {
         return p.rule("xml-arg-any", [&]() {
             auto any_val = loose_typed_or_string(json_value_for_types(common_chat_schema::type_set::all()));
             return p.tool_arg(param_open(p.chars("[^>\\r\\n]", 1, -1)) + any_val);
         });
     }
 
-    common_peg_parser func_close_loose() {
+    parser func_close_loose() {
         return p.rule("xml-func-close-loose", [&]() {
             return p.tool_close(p.literal("</function>") + p.space());
         });
@@ -263,8 +365,6 @@ common_chat_params qwen3_coder_dialect::init(
         const common_chat_generation_params & inputs) const {
     common_chat_params data;
 
-    const std::string GEN_PREFIX = "<|im_start|>assistant\n";
-
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
 
@@ -276,7 +376,7 @@ common_chat_params qwen3_coder_dialect::init(
         "</tool_call>",
     };
 
-    auto is_qwen3_coder  = !supports_reasoning;
+    auto is_qwen3_coder = !supports_reasoning;
 
     // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
     // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
@@ -314,9 +414,6 @@ common_chat_params qwen3_coder_dialect::init(
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
     };
 
-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto grammar           = inputs.get_grammar_mode();
-
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -334,39 +431,11 @@ common_chat_params qwen3_coder_dialect::init(
         data.prompt.append(data.generation_prompt);
     }
 
+    auto grammar = inputs.get_grammar_mode();
+
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
-        auto generation_prompt = p.literal(GEN_PREFIX);
-
-        // The template strips the newline before </think>, so leave it out of the reasoning
-        auto think_end   = (p.literal("\n") + p.token("</think>")) | p.token("</think>");
-        auto think_body  = p.until(think_end | p.token("<tool_call>"));
-        auto think_close = think_end | p.peek(p.token("<tool_call>"));
-
-        auto reasoning_extracted = p.optional(p.token("<think>") + p.space() + p.reasoning(think_body) + think_close);
-        auto reasoning_skipped   = p.optional(p.token("<think>") + p.space() + think_body + think_close);
-
-        auto reasoning = p.eps();
-        if (supports_reasoning && extract_reasoning) {
-            reasoning = reasoning_extracted;
-        }
-
-        // Response format parser
-        if (inputs.has_response_format()) {
-            // The answer must be bare JSON, so the think block is consumed even when it is not extracted
-            if (supports_reasoning && !extract_reasoning) {
-                reasoning = reasoning_skipped;
-            }
-            return generation_prompt + (reasoning << p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
-        }
-
-        // Tool call parser
-        if (inputs.has_active_tools()) {
-            xml_tool_builder builder{ p, inputs, /* allow_bare_function = */ is_qwen3_coder };
-            return generation_prompt + builder.build(reasoning, /* constrained = */ grammar != COMMON_CHAT_GRAMMAR_NONE);
-        }
-
-        // Content only parser
-        return generation_prompt + (reasoning << p.content(p.rest()));
+        return qwen3_coder_parser_builder{ p, inputs, supports_reasoning, /* allow_bare_function = */ is_qwen3_coder }
+            .build(/* constrained = */ grammar != COMMON_CHAT_GRAMMAR_NONE);
     });
 
     if (grammar != COMMON_CHAT_GRAMMAR_NONE) {

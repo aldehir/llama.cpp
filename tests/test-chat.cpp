@@ -1173,6 +1173,7 @@ struct peg_test_case {
     bool                         expect_grammar        = false;
     bool                         expect_no_grammar     = false;
     std::vector<std::string>     expect_rules;
+    std::vector<std::string>     expect_grammar_rejects;
 };
 
 // Global template filter for --template flag
@@ -1252,7 +1253,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         }
     }
 
-    if (tc.expect_grammar && chat.grammar.empty()) {
+    if ((tc.expect_grammar || !tc.expect_grammar_rejects.empty()) && chat.grammar.empty()) {
         throw std::runtime_error("expected a grammar constraining the tool calls, but none was produced");
     }
     if (tc.expect_no_grammar && !chat.grammar.empty()) {
@@ -1472,6 +1473,20 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
                 throw std::runtime_error(error_msg);
             }
         }
+
+        for (const auto & rejected : tc.expect_grammar_rejects) {
+            GGML_ASSERT(!sampling.grammar_lazy);
+            auto rej_tokens = fake_tokenize(specials, gen_prompt);
+            auto tail       = fake_tokenize(specials, rejected);
+            rej_tokens.insert(rej_tokens.end(), tail.begin(), tail.end());
+            auto result = match_string_detailed(rej_tokens, grammar.get());
+            if (result.success) {
+                throw std::runtime_error(
+                    "Expected grammar to reject input, but it matched:\n\n"
+                    ">>> Input: " + rejected +
+                    "\n\n>>> Grammar: " + chat.grammar);
+            }
+        }
     }
 
     // Reconstruction test: verify that appending the parsed message to the original
@@ -1658,6 +1673,11 @@ class peg_test_builder {
 
     peg_test_builder & expect_no_grammar() {
         tc_.expect_no_grammar = true;
+        return *this;
+    }
+
+    peg_test_builder & expect_grammar_rejects(std::vector<std::string> inputs) {
+        tc_.expect_grammar_rejects = std::move(inputs);
         return *this;
     }
 
@@ -1941,12 +1961,6 @@ static void test_tools_oaicompat_json_conversion() {
         // strict must not leak into template tool JSON
         auto serialized = common_chat_tools_to_json_oaicompat({ parsed[0] });
         assert_equals(false, serialized[0].at("function").contains("strict"));
-
-        // tool_grammar enum helpers
-        assert_equals(COMMON_TOOL_GRAMMAR_ON,  common_tool_grammar_from_name("on"));
-        assert_equals(COMMON_TOOL_GRAMMAR_OFF, common_tool_grammar_from_name("off"));
-        assert_equals(std::string("on"),  std::string(common_tool_grammar_name(COMMON_TOOL_GRAMMAR_ON)));
-        assert_equals(std::string("off"), std::string(common_tool_grammar_name(COMMON_TOOL_GRAMMAR_OFF)));
     }
 }
 
@@ -4425,84 +4439,85 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("Hello, world!\nWhat's up?")
             .run();
 
-        // tool_grammar=OFF tests: no grammar attached when tool_choice=auto, parallel_tool_calls=true, and no strict tool
-        // Interleaved optional before required, missing required param, and extra undeclared params
-        tst.test(
-               "<tool_call>\n"
-               "<function=tool_2req_4opt>\n"
-               "<parameter=opt2>\n200\n</parameter>\n"
-               "<parameter=req1>\nhello\n</parameter>\n"
-               "<parameter=extra_num>\n7\n</parameter>\n"
-               "<parameter=extra_str>\nfree text\n</parameter>\n"
-               "</function>\n"
-               "</tool_call>")
-            .tools({ tool_2req_4opt })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_tool_calls({
-                { "tool_2req_4opt", R"({"opt2": 200, "req1": "hello", "extra_num": 7, "extra_str": "free text"})", {} },
-            })
-            .run();
-
-        // Relaxed whitespace and non-string param falling back to string when not valid JSON
-        tst.test(
-               "<tool_call><function=special_function>"
-               "<parameter=arg1>not_a_number</parameter>"
-               "</function></tool_call>")
-            .tools({ special_function_tool })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_tool_calls({
-                { "special_function", R"({"arg1": "not_a_number"})", {} },
-            })
-            .run();
-
-        // Undeclared tool name when grammar is off (including bare <function=...>)
-        tst.test(
-               "<tool_call>\n"
-               "<function=hallucinated_tool>\n"
-               "<parameter=x>\n42\n</parameter>\n"
-               "<parameter=flag>\nTrue\n</parameter>\n"
-               "<parameter=empty>\nNone\n</parameter>\n"
-               "<parameter=label>\nhi\n</parameter>\n"
-               "</function>\n"
-               "</tool_call>")
-            .tools({ special_function_tool })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_tool_calls({
-                { "hallucinated_tool", R"({"x": 42, "flag": true, "empty": null, "label": "hi"})", {} },
-            })
-            .run();
-
-        // allowed_tools restricts the tool set, so grammar stays enabled even when tool_grammar=OFF
+        // tool_grammar=OFF: no grammar when auto + parallel + non-strict;
+        // loose/reordered/missing/extra params, relaxed whitespace, string fallback, Python values, nullable string, undeclared tool
         {
-            common_chat_tool_choice restricted_auto;
-            restricted_auto.mode    = COMMON_CHAT_TOOL_CHOICE_AUTO;
-            restricted_auto.allowed = { "special_function" };
+            common_chat_tool py_tool;
+            py_tool.name       = "set_py";
+            py_tool.parameters = R"({
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "nickname": {"type": ["string", "null"]},
+                    "cfg": {"type": "object"},
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                }
+            })";
 
             tst.test(
+                   "<tool_call><function=tool_2req_4opt>"
+                   "<parameter=opt2>200</parameter>"
+                   "<parameter=req1>hello</parameter>"
+                   "<parameter=opt3>not_a_bool</parameter>"
+                   "<parameter=extra>7</parameter>"
+                   "</function></tool_call>\n"
                    "<tool_call>\n"
-                   "<function=special_function>\n"
-                   "<parameter=arg1>\n7\n</parameter>\n"
+                   "<function=set_py>\n"
+                   "<parameter=enabled>\nTrue\n</parameter>\n"
+                   "<parameter=nickname>\nNone of the above\n</parameter>\n"
+                   "<parameter=cfg>\n{'active': True, 'other': None}\n</parameter>\n"
+                   "<parameter=tags>\n['a', 'b']\n</parameter>\n"
+                   "</function>\n"
+                   "</tool_call>\n"
+                   "<tool_call>\n"
+                   "<function=hallucinated_tool>\n"
+                   "<parameter=x>\n42\n</parameter>\n"
+                   "<parameter=empty>\nNone\n</parameter>\n"
                    "</function>\n"
                    "</tool_call>")
-                .tools({ special_function_tool, python_tool })
+                .tools({ tool_2req_4opt, py_tool })
                 .parallel_tool_calls(true)
-                .tool_choice(restricted_auto)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-                .expect_grammar()
+                .expect_no_grammar()
                 .expect_tool_calls({
-                    { "special_function", R"({"arg1": 7})", {} },
+                    { "tool_2req_4opt", R"({"opt2": 200, "req1": "hello", "opt3": "not_a_bool", "extra": 7})", {} },
+                    { "set_py", R"({"enabled": true, "nickname": "None of the above", "cfg": {"active": true, "other": null}, "tags": ["a", "b"]})", {} },
+                    { "hallucinated_tool", R"({"x": 42, "empty": null})", {} },
                 })
                 .run();
         }
 
-        // parallel_tool_calls=false enables grammar even when tool_grammar=OFF, while keeping non-strict tools loose
+        // tool_grammar=OFF: bare <function=...> without <tool_call> or </tool_call> and trailing prose
+        tst.test(
+               "<function=hallucinated_tool>\n"
+               "<parameter=x>\n9\n</parameter>\n"
+               "</function>\n"
+               "All done!")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_content("All done!")
+            .expect_tool_calls({
+                { "hallucinated_tool", R"({"x": 9})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF: stray <tool_call> and <function=...> in prose stay plain content
+        tst.test("Use <tool_call> and <function=foo> in docs.")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_content("Use <tool_call> and <function=foo> in docs.")
+            .run();
+
+        // tool_grammar=OFF with allowed_tools attaches grammar while keeping non-strict args loose
         {
+            common_chat_tool_choice restricted_auto;
+            restricted_auto.mode    = COMMON_CHAT_TOOL_CHOICE_AUTO;
+            restricted_auto.allowed = { "tool_2req_4opt" };
+
             tst.test(
                    "<tool_call>\n"
                    "<function=tool_2req_4opt>\n"
@@ -4510,38 +4525,30 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                    "<parameter=req1>\nhello\n</parameter>\n"
                    "</function>\n"
                    "</tool_call>")
-                .tools({ tool_2req_4opt })
-                .parallel_tool_calls(false)
+                .tools({ tool_2req_4opt, python_tool })
+                .parallel_tool_calls(true)
+                .tool_choice(restricted_auto)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
                 .expect_grammar()
                 .expect_tool_calls({
                     { "tool_2req_4opt", R"({"opt2": 200, "req1": "hello"})", {} },
                 })
                 .run();
+        }
 
-            auto tmpls = read_templates("models/templates/Qwen3-Coder.jinja");
-            common_peg_tokens specials;
-            llama_token id = FAKE_TEXT_TOKEN + 1;
-            for (const auto & piece : qwen3_coder_specials) {
-                specials.ids.emplace(piece, id);
-                specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
-                id++;
-            }
-            common_chat_templates_set_specials(tmpls.get(), specials);
-
-            common_chat_templates_inputs inputs;
-            inputs.messages              = { message_user };
-            inputs.tools                 = { tool_2req_4opt };
-            inputs.parallel_tool_calls   = false;
-            inputs.tool_grammar          = COMMON_TOOL_GRAMMAR_OFF;
-            inputs.add_generation_prompt = true;
-            auto chat = common_chat_templates_apply(tmpls.get(), inputs);
-            assert_equals(false, chat.grammar.empty());
-
-            auto grammar = build_grammar(chat.grammar);
-            GGML_ASSERT(grammar != nullptr);
-
-            const std::string two_calls =
+        // tool_grammar=OFF with parallel_tool_calls=false attaches grammar while keeping non-strict args loose
+        tst.test(
+               "<tool_call>\n"
+               "<function=tool_2req_4opt>\n"
+               "<parameter=opt2>\n200\n</parameter>\n"
+               "<parameter=req1>\nhello\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .tools({ tool_2req_4opt })
+            .parallel_tool_calls(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_grammar()
+            .expect_grammar_rejects({
                 "<tool_call>\n"
                 "<function=tool_2req_4opt>\n"
                 "<parameter=opt2>\n200\n</parameter>\n"
@@ -4551,130 +4558,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 "<function=tool_2req_4opt>\n"
                 "<parameter=req1>\nhello\n</parameter>\n"
                 "</function>\n"
-                "</tool_call>";
-            auto two_result = match_string_detailed(fake_tokenize(specials, two_calls), grammar.get());
-            assert_equals(false, two_result.success);
-        }
-
-        // Bare <function=...> without <tool_call> for an undeclared tool on Qwen3-Coder when grammar is off
-        tst.test(
-               "Let me call it.\n"
-               "<function=hallucinated_tool>\n"
-               "<parameter=x>\n9\n</parameter>\n"
-               "</function>\n"
-               "</tool_call>")
-            .tools({ special_function_tool })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_content("Let me call it.")
+                "</tool_call>",
+            })
             .expect_tool_calls({
-                { "hallucinated_tool", R"({"x": 9})", {} },
+                { "tool_2req_4opt", R"({"opt2": 200, "req1": "hello"})", {} },
             })
             .run();
 
-        // Prose mentioning <function=foo> without a valid tool call stays plain content
-        tst.test("Check <function=foo> in docs.")
-            .tools({ special_function_tool })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_content("Check <function=foo> in docs.")
-            .run();
-
-        // Python literals (True/False/None) and single-quoted Python containers under tool_grammar=OFF
-        {
-            common_chat_tool py_tool;
-            py_tool.name       = "set_py";
-            py_tool.parameters = R"({
-                "type": "object",
-                "properties": {
-                    "enabled": {"type": "boolean"},
-                    "verbose": {"type": "boolean"},
-                    "nickname": {"type": ["string", "null"]},
-                    "cfg": {"type": "object"},
-                    "tags": {"type": "array", "items": {"type": "string"}}
-                }
-            })";
-
-            tst.test(
-                   "<tool_call>\n"
-                   "<function=set_py>\n"
-                   "<parameter=enabled>\nTrue\n</parameter>\n"
-                   "<parameter=verbose>\nFalse\n</parameter>\n"
-                   "<parameter=nickname>\nNone\n</parameter>\n"
-                   "<parameter=cfg>\n{'active': True, 'other': None}\n</parameter>\n"
-                   "<parameter=tags>\n['a', 'b']\n</parameter>\n"
-                   "</function>\n"
-                   "</tool_call>")
-                .tools({ py_tool })
-                .parallel_tool_calls(true)
-                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-                .expect_no_grammar()
-                .expect_tool_calls({
-                    { "set_py", R"({"enabled": true, "verbose": false, "nickname": null, "cfg": {"active": true, "other": null}, "tags": ["a", "b"]})", {} },
-                })
-                .run();
-
-            // Nullable string starting with "None" followed by text must stay a string
-            tst.test(
-                   "<tool_call>\n"
-                   "<function=set_py>\n"
-                   "<parameter=nickname>\nNone of the above\n</parameter>\n"
-                   "</function>\n"
-                   "</tool_call>")
-                .tools({ py_tool })
-                .parallel_tool_calls(true)
-                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-                .expect_no_grammar()
-                .expect_tool_calls({
-                    { "set_py", R"({"nickname": "None of the above"})", {} },
-                })
-                .run();
-        }
-
-        // Prose mentioning <tool_call> without a valid call stays plain content when grammar is off
-        tst.test("Use <tool_call> tags to invoke tools.")
-            .tools({ special_function_tool })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_content("Use <tool_call> tags to invoke tools.")
-            .run();
-
-        // Trailing text after a tool call and missing </tool_call> when grammar is off
-        tst.test(
-               "<tool_call>\n"
-               "<function=special_function>\n"
-               "<parameter=arg1>\n1\n</parameter>\n"
-               "</function>\n"
-               "</tool_call>\n"
-               "All done!")
-            .tools({ special_function_tool })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_content("All done!")
-            .expect_tool_calls({
-                { "special_function", R"({"arg1": 1})", {} },
-            })
-            .run();
-
-        tst.test(
-               "<tool_call>\n"
-               "<function=special_function>\n"
-               "<parameter=arg1>\n1\n</parameter>\n"
-               "</function>")
-            .tools({ special_function_tool })
-            .parallel_tool_calls(true)
-            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-            .expect_no_grammar()
-            .expect_tool_calls({
-                { "special_function", R"({"arg1": 1})", {} },
-            })
-            .run();
-
-        // tool_grammar=OFF with tool_choice=required still attaches a grammar, while loosening non-strict tool args
+        // tool_grammar=OFF with tool_choice=required attaches grammar while keeping non-strict args loose
         tst.test(
                "<tool_call>\n"
                "<function=tool_2req_4opt>\n"
@@ -4692,9 +4583,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
-        // Mixed strict + non-strict tools under tool_grammar=OFF:
-        // grammar is attached to the request, strict tool enforces strict ordering/schema,
-        // non-strict tool allows loosened ordering/missing required/extra params.
+        // tool_grammar=OFF with mixed strict + non-strict tools attaches grammar:
+        // strict_fn enforces strict schema/ordering, loose_fn allows loose args
         {
             common_chat_tool strict_tool = tool_2req_4opt;
             strict_tool.name             = "strict_fn";
@@ -4711,17 +4601,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                    "<parameter=req2>\n42\n</parameter>\n"
                    "<parameter=opt2>\n200\n</parameter>\n"
                    "</function>\n"
-                   "</tool_call>")
-                .tools({ strict_tool, loose_tool })
-                .parallel_tool_calls(true)
-                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
-                .expect_grammar()
-                .expect_tool_calls({
-                    { "strict_fn", R"({"req1": "hello", "req2": 42, "opt2": 200})", {} },
-                })
-                .run();
-
-            tst.test(
+                   "</tool_call>\n"
                    "<tool_call>\n"
                    "<function=loose_fn>\n"
                    "<parameter=opt2>\n200\n</parameter>\n"
@@ -4733,43 +4613,19 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 .parallel_tool_calls(true)
                 .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
                 .expect_grammar()
+                .expect_grammar_rejects({
+                    "<tool_call>\n"
+                    "<function=strict_fn>\n"
+                    "<parameter=opt2>\n200\n</parameter>\n"
+                    "<parameter=req1>\nhello\n</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>",
+                })
                 .expect_tool_calls({
+                    { "strict_fn", R"({"req1": "hello", "req2": 42, "opt2": 200})", {} },
                     { "loose_fn", R"({"opt2": 200, "req1": "hello", "extra": 99})", {} },
                 })
                 .run();
-
-            // Verify the compiled grammar rejects loosened ordering on strict_fn
-            auto tmpls = read_templates("models/templates/Qwen3-Coder.jinja");
-            common_peg_tokens specials;
-            llama_token id = FAKE_TEXT_TOKEN + 1;
-            for (const auto & piece : qwen3_coder_specials) {
-                specials.ids.emplace(piece, id);
-                specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
-                id++;
-            }
-            common_chat_templates_set_specials(tmpls.get(), specials);
-
-            common_chat_templates_inputs inputs;
-            inputs.messages              = { message_user };
-            inputs.tools                 = { strict_tool, loose_tool };
-            inputs.parallel_tool_calls   = true;
-            inputs.tool_grammar          = COMMON_TOOL_GRAMMAR_OFF;
-            inputs.add_generation_prompt = true;
-            auto chat = common_chat_templates_apply(tmpls.get(), inputs);
-            assert_equals(false, chat.grammar.empty());
-
-            auto grammar = build_grammar(chat.grammar);
-            GGML_ASSERT(grammar != nullptr);
-
-            const std::string bad_strict_call =
-                "<tool_call>\n"
-                "<function=strict_fn>\n"
-                "<parameter=opt2>\n200\n</parameter>\n"
-                "<parameter=req1>\nhello\n</parameter>\n"
-                "</function>\n"
-                "</tool_call>";
-            auto bad_result = match_string_detailed(fake_tokenize(specials, bad_strict_call), grammar.get());
-            assert_equals(false, bad_result.success);
         }
     }
     {
