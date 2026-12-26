@@ -8263,6 +8263,94 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
+
+        // tool_grammar=OFF: no grammar when auto + parallel + non-strict; loose/extra params, Python values, undeclared tool
+        tst.test(" to=special_function<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"special_function\">\n"
+                 "<atem:parameter name=\"arg1\">not_a_number</atem:parameter>\n"
+                 "<atem:parameter name=\"extra\">True</atem:parameter>\n"
+                 "<atem:parameter name=\"cfg\">{'a': None}</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls><|eom|>"
+                 "<|start|>assistant to=hallucinated_tool<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"hallucinated_tool\">\n"
+                 "<atem:parameter name=\"x\">42</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": "not_a_number", "extra": true, "cfg": {"a": null}})", {} },
+                { "hallucinated_tool", R"({"x": 42})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF: quoted ATEM in to=user stays content
+        tst.test(" to=user<|message|>Example:\n" + call_markup)
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_content("Example:\n" + call_markup)
+            .run();
+
+        // tool_grammar=OFF with reasoning_format=NONE still parses tool calls
+        tst.test(" to=self<|message|>Thinking<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_no_grammar()
+            .expect_content("Thinking")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        // tool_grammar=OFF with parallel_tool_calls=false attaches grammar while keeping non-strict args loose
+        tst.test(" to=special_function<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"special_function\">\n"
+                 "<atem:parameter name=\"arg1\">not_a_number</atem:parameter>\n"
+                 "<atem:parameter name=\"extra\">99</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_grammar()
+            .expect_tool_calls({ { "special_function", R"({"arg1": "not_a_number", "extra": 99})", {} } })
+            .run();
+
+        // tool_grammar=OFF with mixed strict + non-strict tools attaches grammar
+        common_chat_tool strict_tool = special_function_tool;
+        strict_tool.name             = "strict_fn";
+        strict_tool.strict           = true;
+
+        tst.test(" to=strict_fn<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"strict_fn\">\n"
+                 "<atem:parameter name=\"arg1\">42</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls><|eom|>"
+                 "<|start|>assistant to=special_function<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"special_function\">\n"
+                 "<atem:parameter name=\"arg1\">not_a_number</atem:parameter>\n"
+                 "<atem:parameter name=\"extra\">99</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ strict_tool, special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_grammar()
+            .expect_tool_calls({
+                { "strict_fn", R"({"arg1": 42})", {} },
+                { "special_function", R"({"arg1": "not_a_number", "extra": 99})", {} },
+            })
+            .run();
     }
 
     // Olala format tests
