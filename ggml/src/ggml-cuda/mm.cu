@@ -556,7 +556,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (src0->type == GGML_TYPE_NVFP4) {
         const ggml_tensor * weight_scale = scale_fold ? ggml_get_src_scale(dst, 0) : nullptr;
-        if (ggml_cuda_mul_mat_nvfp4_cublaslt(ctx, src0, src1, dst, weight_scale, ggml_prec_get_src(dst, 1))) {
+        const ggml_tensor * input_scale  = ggml_get_src_scale(dst, 1);
+        if (ggml_cuda_mul_mat_nvfp4_cublaslt(ctx, src0, src1, dst, weight_scale, input_scale, ggml_prec_get_src(dst, 1))) {
             return scale_fold;
         }
     }

@@ -2597,6 +2597,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // 4-node fused SM120 NVFP4 SwiGLU MLP: (up, gate, glu, down)
+    if (!fused_mul_mat_vec &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 3 })) {
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        ggml_tensor * gate = glu->src[0];
+        ggml_tensor * up   = glu->src[1];
+        ggml_tensor * down = cgraph->nodes[i + 3];
+        const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                        (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+        if (ok && down->src[1] == glu &&
+            ggml_cuda_fused_mlp_nvfp4_cublaslt(*cuda_ctx, up, gate, glu, down)) {
+            fused_mul_mat_vec = true;
+            fused_node_count  = 4;
+        }
+    }
+
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
     }

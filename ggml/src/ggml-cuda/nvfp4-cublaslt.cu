@@ -72,6 +72,28 @@ static nvfp4_lt_q8_policy nvfp4_lt_q8_mode() {
     return policy;
 }
 
+static bool nvfp4_lt_static_scale_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CUDA_NVFP4_STATIC_SCALE");
+        if (!env || env[0] == '\0') {
+            return true;
+        }
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+    }();
+    return enabled;
+}
+
+static bool nvfp4_lt_fused_mlp_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CUDA_NVFP4_FUSED_MLP");
+        if (!env || env[0] == '\0') {
+            return true;
+        }
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+    }();
+    return enabled;
+}
+
 static inline size_t round_up_sz(size_t x, size_t m) {
     return ((x + m - 1) / m) * m;
 }
@@ -332,6 +354,118 @@ static __global__ void k_write_bf16_alpha(
     if (threadIdx.x == 0) {
         *out_alpha = weight_scale_ptr ? *weight_scale_ptr : 1.0f;
         *out_beta  = 0.0f;
+    }
+}
+
+// Static input_scale setup (zero amax reduction!): act_scale = *input_scale_ptr
+static __global__ void k_prepare_static_nvfp4_scales(
+        const float * __restrict__ input_scale_ptr,
+        const float * __restrict__ w_scale_a_ptr,
+        const float * __restrict__ w_scale_b_ptr,
+        float * __restrict__ out_act_scale,
+        float * __restrict__ out_inv_act_scale,
+        float * __restrict__ out_alpha_a,
+        float * __restrict__ out_alpha_b,
+        float * __restrict__ out_beta) {
+    if (threadIdx.x == 0) {
+        const float act_s = *input_scale_ptr;
+        const float inv_s = act_s > 0.0f ? (1.0f / act_s) : 0.0f;
+        const float ws_a  = w_scale_a_ptr ? *w_scale_a_ptr : 1.0f;
+        *out_act_scale     = act_s;
+        *out_inv_act_scale = inv_s;
+        *out_alpha_a       = ws_a * act_s;
+        if (out_alpha_b) {
+            const float ws_b = w_scale_b_ptr ? *w_scale_b_ptr : 1.0f;
+            *out_alpha_b = ws_b * act_s;
+        }
+        *out_beta = 0.0f;
+    }
+}
+
+// Single-pass fused SwiGLU(gate_bf16, up_bf16) -> cuBLASLt NVFP4 (CUDA_R_4F_E2M1 + 128x4 UE4M3 SF)
+static __global__ void k_swiglu_bf16_to_nvfp4_cublaslt(
+        const nv_bfloat16 * __restrict__ gate_bf16,
+        const nv_bfloat16 * __restrict__ up_bf16,
+        uint8_t * __restrict__ dst_fp4,
+        uint8_t * __restrict__ dst_sf,
+        const float * __restrict__ inv_act_scale_ptr,
+        int64_t K, int64_t M, int64_t padded_M, int64_t padded_k_sf) {
+    const int64_t k_sf  = K >> 4;
+    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = padded_M * padded_k_sf;
+    if (idx >= total) {
+        return;
+    }
+
+    const int64_t col   = idx / padded_k_sf;
+    const int64_t k_blk = idx - col * padded_k_sf;
+
+    if (col >= M || k_blk >= k_sf) {
+        dst_sf[sf_offset_128x4(col, k_blk, padded_k_sf)] = 0;
+        return;
+    }
+
+    const float inv_act_scale = *inv_act_scale_ptr;
+    const int64_t base = col * K + (k_blk << 4);
+    const nv_bfloat162 * g2 = reinterpret_cast<const nv_bfloat162 *>(gate_bf16 + base);
+    const nv_bfloat162 * u2 = reinterpret_cast<const nv_bfloat162 *>(up_bf16   + base);
+
+    float v[16];
+    float sub_amax = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const float2 gf = __bfloat1622float2(g2[p]);
+        const float2 uf = __bfloat1622float2(u2[p]);
+        const float s0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+        const float s1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+        v[2 * p]     = s0;
+        v[2 * p + 1] = s1;
+        sub_amax = fmaxf(sub_amax, fmaxf(fabsf(s0), fabsf(s1)));
+    }
+    sub_amax *= inv_act_scale;
+
+    uint8_t ue = 0;
+    if (sub_amax > 0.0f) {
+        ue = __nv_fp8_e4m3(sub_amax / 6.0f).__x;
+        if (ue == 0x7Fu || ue == 0xFFu) {
+            ue = 0x7Eu;
+        }
+    }
+    dst_sf[sf_offset_128x4(col, k_blk, padded_k_sf)] = ue;
+
+    const float sub_d = decode_ue4m3_val(ue);
+    const float inv_d = sub_d > 0.0f ? (inv_act_scale / sub_d) : 0.0f;
+
+    uint8_t packed[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        packed[p] = __nv_cvt_float2_to_fp4x2(
+            make_float2(v[2 * p] * inv_d, v[2 * p + 1] * inv_d),
+            __NV_E2M1, cudaRoundNearest);
+    }
+    *reinterpret_cast<uint64_t *>(dst_fp4 + col * (K >> 1) + (k_blk << 3)) =
+        *reinterpret_cast<const uint64_t *>(packed);
+}
+
+static __global__ void k_swiglu_bf16_amax_partials(
+        const nv_bfloat16 * __restrict__ gate_bf16,
+        const nv_bfloat16 * __restrict__ up_bf16,
+        int64_t total, float * __restrict__ partials) {
+    float amax = 0.0f;
+    const nv_bfloat162 * g2 = reinterpret_cast<const nv_bfloat162 *>(gate_bf16);
+    const nv_bfloat162 * u2 = reinterpret_cast<const nv_bfloat162 *>(up_bf16);
+    const int64_t total2 = total >> 1;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total2; i += (int64_t) blockDim.x * gridDim.x) {
+        const float2 gf = __bfloat1622float2(g2[i]);
+        const float2 uf = __bfloat1622float2(u2[i]);
+        const float s0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+        const float s1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+        amax = fmaxf(amax, fmaxf(fabsf(s0), fabsf(s1)));
+    }
+    __shared__ float shared[WARP_SIZE];
+    amax = block_reduce<block_reduce_method::MAX, 256>(amax, shared);
+    if (threadIdx.x == 0) {
+        partials[blockIdx.x] = amax;
     }
 }
 
@@ -816,7 +950,8 @@ bool ggml_cuda_should_use_nvfp4_cublaslt(
 
 bool ggml_cuda_mul_mat_nvfp4_cublaslt(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst, const ggml_tensor * weight_scale, ggml_prec prec_requested) {
+        ggml_tensor * dst, const ggml_tensor * weight_scale, const ggml_tensor * input_scale,
+        ggml_prec prec_requested) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_should_use_nvfp4_cublaslt(src0, src1, dst, prec_requested, cc)) {
         return false;
@@ -840,7 +975,10 @@ bool ggml_cuda_mul_mat_nvfp4_cublaslt(
         return false;
     }
 
-    const float * w_scale_ptr = weight_scale ? reinterpret_cast<const float *>(weight_scale->data) : nullptr;
+    const float * w_scale_ptr  = weight_scale ? reinterpret_cast<const float *>(weight_scale->data) : nullptr;
+    const float * in_scale_ptr = (nvfp4_lt_static_scale_enabled() && input_scale &&
+                                  input_scale->type == GGML_TYPE_F32 && ggml_is_scalar(input_scale))
+        ? reinterpret_cast<const float *>(input_scale->data) : nullptr;
 
     ggml_cuda_pool_alloc<float> d_scalars(ctx.pool(), 3); // [0]=alpha, [1]=beta, [2]=inv_act_scale
     float * d_alpha = d_scalars.ptr + 0;
@@ -872,19 +1010,24 @@ bool ggml_cuda_mul_mat_nvfp4_cublaslt(
             if (!sc.ensure(need_buf, need_sf)) {
                 return false;
             }
-            const int64_t total = K * M;
-            const int rblocks = (int) std::min<int64_t>((total + 1023) / 1024, 1024);
-            ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), rblocks);
-            if (src1->type == GGML_TYPE_BF16) {
-                k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
-                    reinterpret_cast<const nv_bfloat16 *>(src1->data), K, M, s11, reduce_tmp.ptr);
+            if (in_scale_ptr) {
+                k_prepare_static_nvfp4_scales<<<1, 1, 0, stream>>>(
+                    in_scale_ptr, w_scale_ptr, nullptr, sc.d_act_scale, d_inv_s, d_alpha, nullptr, d_beta);
             } else {
-                k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
-                    reinterpret_cast<const float *>(src1->data), K, M, s11, reduce_tmp.ptr);
+                const int64_t total = K * M;
+                const int rblocks = (int) std::min<int64_t>((total + 1023) / 1024, 1024);
+                ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), rblocks);
+                if (src1->type == GGML_TYPE_BF16) {
+                    k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
+                        reinterpret_cast<const nv_bfloat16 *>(src1->data), K, M, s11, reduce_tmp.ptr);
+                } else {
+                    k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
+                        reinterpret_cast<const float *>(src1->data), K, M, s11, reduce_tmp.ptr);
+                }
+                k_src1_amax_finalize<<<1, 256, 0, stream>>>(
+                    reduce_tmp.ptr, rblocks, w_scale_ptr, nullptr, 6.0f * 448.0f,
+                    sc.d_act_scale, d_alpha, d_beta, d_inv_s);
             }
-            k_src1_amax_finalize<<<1, 256, 0, stream>>>(
-                reduce_tmp.ptr, rblocks, w_scale_ptr, nullptr, 6.0f * 448.0f,
-                sc.d_act_scale, d_alpha, d_beta, d_inv_s);
 
             const int qblocks = (int) ((padded_M * padded_k_sf + 255) / 256);
             if (src1->type == GGML_TYPE_BF16) {
@@ -1034,6 +1177,244 @@ bool ggml_cuda_mul_mat_nvfp4_cublaslt(
     return true;
 }
 
+static bool run_nvfp4_gemm_lt(
+        ggml_backend_cuda_context & ctx,
+        const weight_cache_entry & wentry,
+        const void * b_ptr, void * b_sf,
+        const float * d_alpha, const float * d_beta,
+        void * dst_ptr, ggml_type dst_ggml_type,
+        int64_t M, int64_t N, int64_t K,
+        void * ws_ptr, cudaStream_t stream) {
+    cublasLtMatmulDesc_t op_desc;
+    cublasLtMatrixLayout_t a_desc, b_desc, d_desc;
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t trans_a = CUBLAS_OP_T;
+    const cublasOperation_t trans_b = CUBLAS_OP_N;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
+    const cublasLtPointerMode_t ptr_mode = CUBLASLT_POINTER_MODE_DEVICE;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptr_mode, sizeof(ptr_mode)));
+    const cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode, sizeof(scale_mode)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode, sizeof(scale_mode)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wentry.d_sf, sizeof(wentry.d_sf)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf, sizeof(b_sf)));
+
+    const cudaDataType_t d_dtype = (dst_ggml_type == GGML_TYPE_BF16) ? CUDA_R_16BF : CUDA_R_32F;
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_4F_E2M1, K, N, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_4F_E2M1, K, M, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&d_desc, d_dtype, N, M, N));
+
+    cublasLtMatmulAlgo_t algo;
+    const bool found = get_or_find_algo(
+        ctx.cublaslt_handle(), ctx.device, nvfp4_lt_mode::FP4, (int) dst_ggml_type, M, N, K,
+        op_desc, a_desc, b_desc, d_desc, algo);
+
+    bool ok = false;
+    if (found) {
+        const cublasStatus_t st = cublasLtMatmul(
+            ctx.cublaslt_handle(), op_desc,
+            d_alpha, wentry.d_data, a_desc, b_ptr, b_desc,
+            d_beta, dst_ptr, d_desc, dst_ptr, d_desc,
+            &algo, ws_ptr, NVFP4_LT_WORKSPACE_BYTES, stream);
+        ok = (st == CUBLAS_STATUS_SUCCESS);
+    }
+
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(d_desc));
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(b_desc));
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a_desc));
+    CUBLAS_CHECK(cublasLtMatmulDescDestroy(op_desc));
+    return ok;
+}
+
+bool ggml_cuda_should_fuse_mlp_nvfp4_cublaslt(
+        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+        const ggml_tensor * down, int cc) {
+    if (!nvfp4_lt_enabled() || !nvfp4_lt_fused_mlp_enabled() || !blackwell_mma_available(cc)) {
+        return false;
+    }
+    if (!up || !gate || !glu || !down) {
+        return false;
+    }
+    if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT ||
+        glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+    if (up->src[1] != gate->src[1] || down->src[1] != glu) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE ||
+        ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE ||
+        ggml_get_op_params_i32(down, 1) != GGML_HINT_NONE) {
+        return false;
+    }
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * w_gate = gate->src[0];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * x      = up->src[1];
+    if (!ggml_are_same_shape(w_up, w_gate)) {
+        return false;
+    }
+    if (w_down->ne[0] != w_up->ne[1] || (w_up->ne[1] % QK_NVFP4 != 0)) {
+        return false;
+    }
+    // All three projections must use native W4A4 NVFP4 precision
+    if (ggml_cuda_mmq_get_prec_src1(w_up->type,   ggml_prec_get_src(up,   1), cc) != GGML_PREC_Q4 ||
+        ggml_cuda_mmq_get_prec_src1(w_gate->type, ggml_prec_get_src(gate, 1), cc) != GGML_PREC_Q4 ||
+        ggml_cuda_mmq_get_prec_src1(w_down->type, ggml_prec_get_src(down, 1), cc) != GGML_PREC_Q4) {
+        return false;
+    }
+    return ggml_cuda_should_use_nvfp4_cublaslt(w_up,   x,   up,   ggml_prec_get_src(up,   1), cc) &&
+           ggml_cuda_should_use_nvfp4_cublaslt(w_gate, x,   gate, ggml_prec_get_src(gate, 1), cc) &&
+           ggml_cuda_should_use_nvfp4_cublaslt(w_down, glu, down, ggml_prec_get_src(down, 1), cc);
+}
+
+bool ggml_cuda_fused_mlp_nvfp4_cublaslt(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+        ggml_tensor * down) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_should_fuse_mlp_nvfp4_cublaslt(up, gate, glu, down, cc)) {
+        return false;
+    }
+
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * w_gate = gate->src[0];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * x      = up->src[1];
+
+    const int64_t K     = w_up->ne[0];
+    const int64_t N_ff  = w_up->ne[1];
+    const int64_t K_out = w_down->ne[1];
+    const int64_t M     = x->ne[1];
+    const int64_t s11   = x->nb[1] / x->nb[0];
+
+    cudaStream_t stream = ctx.stream();
+
+    weight_cache_entry we_up, we_gate, we_down;
+    if (!get_or_build_weight(ctx.device, w_up->data,   K,    N_ff,  nvfp4_lt_mode::FP4, stream, we_up) ||
+        !get_or_build_weight(ctx.device, w_gate->data, K,    N_ff,  nvfp4_lt_mode::FP4, stream, we_gate) ||
+        !get_or_build_weight(ctx.device, w_down->data, N_ff, K_out, nvfp4_lt_mode::FP4, stream, we_down)) {
+        return false;
+    }
+
+    const ggml_tensor * ws_up_t   = ggml_get_src_scale(up,   0);
+    const ggml_tensor * ws_gate_t = ggml_get_src_scale(gate, 0);
+    const ggml_tensor * ws_down_t = ggml_get_src_scale(down, 0);
+    const ggml_tensor * is_up_t   = ggml_get_src_scale(up,   1);
+    const ggml_tensor * is_down_t = ggml_get_src_scale(down, 1);
+
+    const float * ws_up   = (ws_up_t   && ggml_nelements(ws_up_t)   == 1) ? reinterpret_cast<const float *>(ws_up_t->data)   : nullptr;
+    const float * ws_gate = (ws_gate_t && ggml_nelements(ws_gate_t) == 1) ? reinterpret_cast<const float *>(ws_gate_t->data) : nullptr;
+    const float * ws_down = (ws_down_t && ggml_nelements(ws_down_t) == 1) ? reinterpret_cast<const float *>(ws_down_t->data) : nullptr;
+    const float * is_up   = (nvfp4_lt_static_scale_enabled() && is_up_t   && is_up_t->type   == GGML_TYPE_F32 && ggml_is_scalar(is_up_t))
+        ? reinterpret_cast<const float *>(is_up_t->data) : nullptr;
+    const float * is_down = (nvfp4_lt_static_scale_enabled() && is_down_t && is_down_t->type == GGML_TYPE_F32 && ggml_is_scalar(is_down_t))
+        ? reinterpret_cast<const float *>(is_down_t->data) : nullptr;
+
+    nvfp4_lt_state & state = get_state();
+    src1_quant_cache & sc  = state.src1_cache[ctx.device];
+
+    const size_t padded_M       = round_up_sz((size_t) M, 128);
+    const size_t padded_k_sf_in = round_up_sz((size_t) (K >> 4), 4);
+    const size_t padded_k_sf_ff = round_up_sz((size_t) (N_ff >> 4), 4);
+    const size_t need_buf       = std::max<size_t>((size_t) M * (size_t) (K >> 1), (size_t) M * (size_t) (N_ff >> 1));
+    const size_t need_sf        = padded_M * std::max<size_t>(padded_k_sf_in, padded_k_sf_ff);
+    if (!sc.ensure(need_buf, need_sf)) {
+        return false;
+    }
+
+    // [0]=alpha_up, [1]=alpha_gate, [2]=alpha_down, [3]=beta, [4]=inv_s_in, [5]=inv_s_ff
+    ggml_cuda_pool_alloc<float> d_sc(ctx.pool(), 6);
+    float * d_alpha_up   = d_sc.ptr + 0;
+    float * d_alpha_gate = d_sc.ptr + 1;
+    float * d_alpha_down = d_sc.ptr + 2;
+    float * d_beta       = d_sc.ptr + 3;
+    float * d_inv_s_in   = d_sc.ptr + 4;
+    float * d_inv_s_ff   = d_sc.ptr + 5;
+
+    // 1) Quantize x -> NVFP4 once
+    if (is_up) {
+        k_prepare_static_nvfp4_scales<<<1, 1, 0, stream>>>(
+            is_up, ws_up, ws_gate, sc.d_act_scale, d_inv_s_in, d_alpha_up, d_alpha_gate, d_beta);
+    } else {
+        const int64_t total = K * M;
+        const int rblocks = (int) std::min<int64_t>((total + 1023) / 1024, 1024);
+        ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), rblocks);
+        if (x->type == GGML_TYPE_BF16) {
+            k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
+                reinterpret_cast<const nv_bfloat16 *>(x->data), K, M, s11, reduce_tmp.ptr);
+        } else {
+            k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
+                reinterpret_cast<const float *>(x->data), K, M, s11, reduce_tmp.ptr);
+        }
+        k_src1_amax_finalize<<<1, 256, 0, stream>>>(
+            reduce_tmp.ptr, rblocks, ws_up, nullptr, 6.0f * 448.0f,
+            sc.d_act_scale, d_alpha_up, d_beta, d_inv_s_in);
+        k_compute_alpha_from_act_scale<<<1, 1, 0, stream>>>(
+            sc.d_act_scale, ws_gate, nullptr, d_alpha_gate, d_beta);
+    }
+
+    const int qblocks_in = (int) ((padded_M * padded_k_sf_in + 255) / 256);
+    if (x->type == GGML_TYPE_BF16) {
+        k_quantize_src1_nvfp4_cublaslt<<<qblocks_in, 256, 0, stream>>>(
+            reinterpret_cast<const nv_bfloat16 *>(x->data), sc.d_buf, sc.d_sf, d_inv_s_in,
+            K, M, s11, (int64_t) padded_M, (int64_t) padded_k_sf_in);
+    } else {
+        k_quantize_src1_nvfp4_cublaslt<<<qblocks_in, 256, 0, stream>>>(
+            reinterpret_cast<const float *>(x->data), sc.d_buf, sc.d_sf, d_inv_s_in,
+            K, M, s11, (int64_t) padded_M, (int64_t) padded_k_sf_in);
+    }
+
+    // 2) gate and up GEMMs into compact BF16 scratch buffers (2x less bandwidth than F32!)
+    const size_t gu_elems = round_up_sz((size_t) N_ff * (size_t) M, 128);
+    ggml_cuda_pool_alloc<nv_bfloat16> d_gu_raw(ctx.pool(), 2 * gu_elems + 128);
+    nv_bfloat16 * d_gate_bf16 = reinterpret_cast<nv_bfloat16 *>(
+        (reinterpret_cast<uintptr_t>(d_gu_raw.ptr) + 255ULL) & ~255ULL);
+    nv_bfloat16 * d_up_bf16 = d_gate_bf16 + gu_elems;
+
+    ggml_cuda_pool_alloc<char> ws_raw(ctx.pool(), NVFP4_LT_WORKSPACE_BYTES + 256);
+    void * ws_ptr = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(ws_raw.ptr) + 255ULL) & ~255ULL);
+
+    if (!run_nvfp4_gemm_lt(ctx, we_gate, sc.d_buf, sc.d_sf, d_alpha_gate, d_beta,
+                           d_gate_bf16, GGML_TYPE_BF16, M, N_ff, K, ws_ptr, stream) ||
+        !run_nvfp4_gemm_lt(ctx, we_up,   sc.d_buf, sc.d_sf, d_alpha_up,   d_beta,
+                           d_up_bf16,   GGML_TYPE_BF16, M, N_ff, K, ws_ptr, stream)) {
+        sc.valid = false;
+        return false;
+    }
+
+    // 3) Single-pass fused SwiGLU(gate_bf16, up_bf16) -> NVFP4 (skips writing F32 glu & amax!)
+    if (is_down) {
+        k_prepare_static_nvfp4_scales<<<1, 1, 0, stream>>>(
+            is_down, ws_down, nullptr, sc.d_act_scale, d_inv_s_ff, d_alpha_down, nullptr, d_beta);
+    } else {
+        const int64_t total_ff = N_ff * M;
+        const int rblocks = (int) std::min<int64_t>((total_ff + 1023) / 1024, 1024);
+        ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), rblocks);
+        k_swiglu_bf16_amax_partials<<<rblocks, 256, 0, stream>>>(d_gate_bf16, d_up_bf16, total_ff, reduce_tmp.ptr);
+        k_src1_amax_finalize<<<1, 256, 0, stream>>>(
+            reduce_tmp.ptr, rblocks, ws_down, nullptr, 6.0f * 448.0f,
+            sc.d_act_scale, d_alpha_down, d_beta, d_inv_s_ff);
+    }
+
+    const int qblocks_ff = (int) ((padded_M * padded_k_sf_ff + 255) / 256);
+    k_swiglu_bf16_to_nvfp4_cublaslt<<<qblocks_ff, 256, 0, stream>>>(
+        d_gate_bf16, d_up_bf16, sc.d_buf, sc.d_sf, d_inv_s_ff,
+        N_ff, M, (int64_t) padded_M, (int64_t) padded_k_sf_ff);
+
+    // 4) down_proj GEMM directly into down->data
+    const bool ok = run_nvfp4_gemm_lt(
+        ctx, we_down, sc.d_buf, sc.d_sf, d_alpha_down, d_beta,
+        down->data, down->type, M, K_out, N_ff, ws_ptr, stream);
+
+    sc.valid = false; // sc.d_buf was overwritten with glu's quantized activations
+    return ok;
+}
+
 void ggml_cuda_nvfp4_cublaslt_free_buffer(int device, void * base_ptr, size_t size) {
     if (!base_ptr || size == 0) {
         return;
@@ -1072,9 +1453,263 @@ bool ggml_cuda_should_use_nvfp4_cublaslt(
 
 bool ggml_cuda_mul_mat_nvfp4_cublaslt(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst, const ggml_tensor * weight_scale, ggml_prec prec_requested) {
-    GGML_UNUSED_VARS(ctx, src0, src1, dst, weight_scale, prec_requested);
+        ggml_tensor * dst, const ggml_tensor * weight_scale, const ggml_tensor * input_scale,
+        ggml_prec prec_requested) {
+    GGML_UNUSED_VARS(ctx, src0, src1, dst, weight_scale, input_scale, prec_requested);
     return false;
+}
+
+bool ggml_cuda_should_fuse_mlp_nvfp4_cublaslt(
+        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+        const ggml_tensor * down, int cc) {
+    GGML_UNUSED_VARS(up, gate, glu, down, cc);
+    return false;
+}
+
+bool ggml_cuda_fused_mlp_nvfp4_cublaslt(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+        ggml_tensor * down) {
+    GGML_UNUSED_VARS(ctx, up, gate, glu, down);
+    return false;
+}
+
+static bool run_nvfp4_gemm_lt(
+        ggml_backend_cuda_context & ctx,
+        const weight_cache_entry & wentry,
+        const void * b_ptr, void * b_sf,
+        const float * d_alpha, const float * d_beta,
+        void * dst_ptr, ggml_type dst_ggml_type,
+        int64_t M, int64_t N, int64_t K,
+        void * ws_ptr, cudaStream_t stream) {
+    cublasLtMatmulDesc_t op_desc;
+    cublasLtMatrixLayout_t a_desc, b_desc, d_desc;
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t trans_a = CUBLAS_OP_T;
+    const cublasOperation_t trans_b = CUBLAS_OP_N;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
+    const cublasLtPointerMode_t ptr_mode = CUBLASLT_POINTER_MODE_DEVICE;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptr_mode, sizeof(ptr_mode)));
+    const cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode, sizeof(scale_mode)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode, sizeof(scale_mode)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wentry.d_sf, sizeof(wentry.d_sf)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf, sizeof(b_sf)));
+
+    const cudaDataType_t d_dtype = (dst_ggml_type == GGML_TYPE_BF16) ? CUDA_R_16BF : CUDA_R_32F;
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_4F_E2M1, K, N, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_4F_E2M1, K, M, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&d_desc, d_dtype, N, M, N));
+
+    cublasLtMatmulAlgo_t algo;
+    const bool found = get_or_find_algo(
+        ctx.cublaslt_handle(), ctx.device, nvfp4_lt_mode::FP4, (int) dst_ggml_type, M, N, K,
+        op_desc, a_desc, b_desc, d_desc, algo);
+
+    bool ok = false;
+    if (found) {
+        const cublasStatus_t st = cublasLtMatmul(
+            ctx.cublaslt_handle(), op_desc,
+            d_alpha, wentry.d_data, a_desc, b_ptr, b_desc,
+            d_beta, dst_ptr, d_desc, dst_ptr, d_desc,
+            &algo, ws_ptr, NVFP4_LT_WORKSPACE_BYTES, stream);
+        ok = (st == CUBLAS_STATUS_SUCCESS);
+    }
+
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(d_desc));
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(b_desc));
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a_desc));
+    CUBLAS_CHECK(cublasLtMatmulDescDestroy(op_desc));
+    return ok;
+}
+
+bool ggml_cuda_should_fuse_mlp_nvfp4_cublaslt(
+        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+        const ggml_tensor * down, int cc) {
+    if (!nvfp4_lt_enabled() || !nvfp4_lt_fused_mlp_enabled() || !blackwell_mma_available(cc)) {
+        return false;
+    }
+    if (!up || !gate || !glu || !down) {
+        return false;
+    }
+    if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT ||
+        glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+    if (up->src[1] != gate->src[1] || down->src[1] != glu) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE ||
+        ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE ||
+        ggml_get_op_params_i32(down, 1) != GGML_HINT_NONE) {
+        return false;
+    }
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * w_gate = gate->src[0];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * x      = up->src[1];
+    if (!ggml_are_same_shape(w_up, w_gate)) {
+        return false;
+    }
+    if (w_down->ne[0] != w_up->ne[1] || (w_up->ne[1] % QK_NVFP4 != 0)) {
+        return false;
+    }
+    // All three projections must use native W4A4 NVFP4 precision
+    if (ggml_cuda_mmq_get_prec_src1(w_up->type,   ggml_prec_get_src(up,   1), cc) != GGML_PREC_Q4 ||
+        ggml_cuda_mmq_get_prec_src1(w_gate->type, ggml_prec_get_src(gate, 1), cc) != GGML_PREC_Q4 ||
+        ggml_cuda_mmq_get_prec_src1(w_down->type, ggml_prec_get_src(down, 1), cc) != GGML_PREC_Q4) {
+        return false;
+    }
+    return ggml_cuda_should_use_nvfp4_cublaslt(w_up,   x,   up,   ggml_prec_get_src(up,   1), cc) &&
+           ggml_cuda_should_use_nvfp4_cublaslt(w_gate, x,   gate, ggml_prec_get_src(gate, 1), cc) &&
+           ggml_cuda_should_use_nvfp4_cublaslt(w_down, glu, down, ggml_prec_get_src(down, 1), cc);
+}
+
+bool ggml_cuda_fused_mlp_nvfp4_cublaslt(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+        ggml_tensor * down) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_should_fuse_mlp_nvfp4_cublaslt(up, gate, glu, down, cc)) {
+        return false;
+    }
+
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * w_gate = gate->src[0];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * x      = up->src[1];
+
+    const int64_t K     = w_up->ne[0];
+    const int64_t N_ff  = w_up->ne[1];
+    const int64_t K_out = w_down->ne[1];
+    const int64_t M     = x->ne[1];
+    const int64_t s11   = x->nb[1] / x->nb[0];
+
+    cudaStream_t stream = ctx.stream();
+
+    weight_cache_entry we_up, we_gate, we_down;
+    if (!get_or_build_weight(ctx.device, w_up->data,   K,    N_ff,  nvfp4_lt_mode::FP4, stream, we_up) ||
+        !get_or_build_weight(ctx.device, w_gate->data, K,    N_ff,  nvfp4_lt_mode::FP4, stream, we_gate) ||
+        !get_or_build_weight(ctx.device, w_down->data, N_ff, K_out, nvfp4_lt_mode::FP4, stream, we_down)) {
+        return false;
+    }
+
+    const ggml_tensor * ws_up_t   = ggml_get_src_scale(up,   0);
+    const ggml_tensor * ws_gate_t = ggml_get_src_scale(gate, 0);
+    const ggml_tensor * ws_down_t = ggml_get_src_scale(down, 0);
+    const ggml_tensor * is_up_t   = ggml_get_src_scale(up,   1);
+    const ggml_tensor * is_down_t = ggml_get_src_scale(down, 1);
+
+    const float * ws_up   = (ws_up_t   && ggml_nelements(ws_up_t)   == 1) ? reinterpret_cast<const float *>(ws_up_t->data)   : nullptr;
+    const float * ws_gate = (ws_gate_t && ggml_nelements(ws_gate_t) == 1) ? reinterpret_cast<const float *>(ws_gate_t->data) : nullptr;
+    const float * ws_down = (ws_down_t && ggml_nelements(ws_down_t) == 1) ? reinterpret_cast<const float *>(ws_down_t->data) : nullptr;
+    const float * is_up   = (nvfp4_lt_static_scale_enabled() && is_up_t   && is_up_t->type   == GGML_TYPE_F32 && ggml_is_scalar(is_up_t))
+        ? reinterpret_cast<const float *>(is_up_t->data) : nullptr;
+    const float * is_down = (nvfp4_lt_static_scale_enabled() && is_down_t && is_down_t->type == GGML_TYPE_F32 && ggml_is_scalar(is_down_t))
+        ? reinterpret_cast<const float *>(is_down_t->data) : nullptr;
+
+    nvfp4_lt_state & state = get_state();
+    src1_quant_cache & sc  = state.src1_cache[ctx.device];
+
+    const size_t padded_M       = round_up_sz((size_t) M, 128);
+    const size_t padded_k_sf_in = round_up_sz((size_t) (K >> 4), 4);
+    const size_t padded_k_sf_ff = round_up_sz((size_t) (N_ff >> 4), 4);
+    const size_t need_buf       = std::max<size_t>((size_t) M * (size_t) (K >> 1), (size_t) M * (size_t) (N_ff >> 1));
+    const size_t need_sf        = padded_M * std::max<size_t>(padded_k_sf_in, padded_k_sf_ff);
+    if (!sc.ensure(need_buf, need_sf)) {
+        return false;
+    }
+
+    // [0]=alpha_up, [1]=alpha_gate, [2]=alpha_down, [3]=beta, [4]=inv_s_in, [5]=inv_s_ff
+    ggml_cuda_pool_alloc<float> d_sc(ctx.pool(), 6);
+    float * d_alpha_up   = d_sc.ptr + 0;
+    float * d_alpha_gate = d_sc.ptr + 1;
+    float * d_alpha_down = d_sc.ptr + 2;
+    float * d_beta       = d_sc.ptr + 3;
+    float * d_inv_s_in   = d_sc.ptr + 4;
+    float * d_inv_s_ff   = d_sc.ptr + 5;
+
+    // 1) Quantize x -> NVFP4 once
+    if (is_up) {
+        k_prepare_static_nvfp4_scales<<<1, 1, 0, stream>>>(
+            is_up, ws_up, ws_gate, sc.d_act_scale, d_inv_s_in, d_alpha_up, d_alpha_gate, d_beta);
+    } else {
+        const int64_t total = K * M;
+        const int rblocks = (int) std::min<int64_t>((total + 1023) / 1024, 1024);
+        ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), rblocks);
+        if (x->type == GGML_TYPE_BF16) {
+            k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
+                reinterpret_cast<const nv_bfloat16 *>(x->data), K, M, s11, reduce_tmp.ptr);
+        } else {
+            k_src1_amax_partials<<<rblocks, 256, 0, stream>>>(
+                reinterpret_cast<const float *>(x->data), K, M, s11, reduce_tmp.ptr);
+        }
+        k_src1_amax_finalize<<<1, 256, 0, stream>>>(
+            reduce_tmp.ptr, rblocks, ws_up, nullptr, 6.0f * 448.0f,
+            sc.d_act_scale, d_alpha_up, d_beta, d_inv_s_in);
+        k_compute_alpha_from_act_scale<<<1, 1, 0, stream>>>(
+            sc.d_act_scale, ws_gate, nullptr, d_alpha_gate, d_beta);
+    }
+
+    const int qblocks_in = (int) ((padded_M * padded_k_sf_in + 255) / 256);
+    if (x->type == GGML_TYPE_BF16) {
+        k_quantize_src1_nvfp4_cublaslt<<<qblocks_in, 256, 0, stream>>>(
+            reinterpret_cast<const nv_bfloat16 *>(x->data), sc.d_buf, sc.d_sf, d_inv_s_in,
+            K, M, s11, (int64_t) padded_M, (int64_t) padded_k_sf_in);
+    } else {
+        k_quantize_src1_nvfp4_cublaslt<<<qblocks_in, 256, 0, stream>>>(
+            reinterpret_cast<const float *>(x->data), sc.d_buf, sc.d_sf, d_inv_s_in,
+            K, M, s11, (int64_t) padded_M, (int64_t) padded_k_sf_in);
+    }
+
+    // 2) gate and up GEMMs into compact BF16 scratch buffers (2x less bandwidth than F32!)
+    const size_t gu_elems = round_up_sz((size_t) N_ff * (size_t) M, 128);
+    ggml_cuda_pool_alloc<nv_bfloat16> d_gu_raw(ctx.pool(), 2 * gu_elems + 128);
+    nv_bfloat16 * d_gate_bf16 = reinterpret_cast<nv_bfloat16 *>(
+        (reinterpret_cast<uintptr_t>(d_gu_raw.ptr) + 255ULL) & ~255ULL);
+    nv_bfloat16 * d_up_bf16 = d_gate_bf16 + gu_elems;
+
+    ggml_cuda_pool_alloc<char> ws_raw(ctx.pool(), NVFP4_LT_WORKSPACE_BYTES + 256);
+    void * ws_ptr = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(ws_raw.ptr) + 255ULL) & ~255ULL);
+
+    if (!run_nvfp4_gemm_lt(ctx, we_gate, sc.d_buf, sc.d_sf, d_alpha_gate, d_beta,
+                           d_gate_bf16, GGML_TYPE_BF16, M, N_ff, K, ws_ptr, stream) ||
+        !run_nvfp4_gemm_lt(ctx, we_up,   sc.d_buf, sc.d_sf, d_alpha_up,   d_beta,
+                           d_up_bf16,   GGML_TYPE_BF16, M, N_ff, K, ws_ptr, stream)) {
+        sc.valid = false;
+        return false;
+    }
+
+    // 3) Single-pass fused SwiGLU(gate_bf16, up_bf16) -> NVFP4 (skips writing F32 glu & amax!)
+    if (is_down) {
+        k_prepare_static_nvfp4_scales<<<1, 1, 0, stream>>>(
+            is_down, ws_down, nullptr, sc.d_act_scale, d_inv_s_ff, d_alpha_down, nullptr, d_beta);
+    } else {
+        const int64_t total_ff = N_ff * M;
+        const int rblocks = (int) std::min<int64_t>((total_ff + 1023) / 1024, 1024);
+        ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), rblocks);
+        k_swiglu_bf16_amax_partials<<<rblocks, 256, 0, stream>>>(d_gate_bf16, d_up_bf16, total_ff, reduce_tmp.ptr);
+        k_src1_amax_finalize<<<1, 256, 0, stream>>>(
+            reduce_tmp.ptr, rblocks, ws_down, nullptr, 6.0f * 448.0f,
+            sc.d_act_scale, d_alpha_down, d_beta, d_inv_s_ff);
+    }
+
+    const int qblocks_ff = (int) ((padded_M * padded_k_sf_ff + 255) / 256);
+    k_swiglu_bf16_to_nvfp4_cublaslt<<<qblocks_ff, 256, 0, stream>>>(
+        d_gate_bf16, d_up_bf16, sc.d_buf, sc.d_sf, d_inv_s_ff,
+        N_ff, M, (int64_t) padded_M, (int64_t) padded_k_sf_ff);
+
+    // 4) down_proj GEMM directly into down->data
+    const bool ok = run_nvfp4_gemm_lt(
+        ctx, we_down, sc.d_buf, sc.d_sf, d_alpha_down, d_beta,
+        down->data, down->type, M, K_out, N_ff, ws_ptr, stream);
+
+    sc.valid = false; // sc.d_buf was overwritten with glu's quantized activations
+    return ok;
 }
 
 void ggml_cuda_nvfp4_cublaslt_free_buffer(int device, void * base_ptr, size_t size) {
