@@ -486,6 +486,13 @@ class common_chat_session {
     common_chat_msg            result;
     bool                       templated = false;
     bool                       finished  = false;
+
+    // generation prompt and input seen so far, parsed again on every feed with the results it can keep
+    common_peg_parse_context parse_ctx;
+    size_t                   parse_fed    = 0; // bytes of input already in parse_ctx
+    bool                     parse_primed = false;
+
+    common_chat_msg parse_appended(bool is_partial);
 };
 
 // used by arg and server
