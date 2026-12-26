@@ -929,6 +929,8 @@ struct llm_graph_params {
 
     uint32_t n_outputs;
 
+    int32_t logits_top_k = 0;
+
     llm_graph_cb cb;
 
     llm_graph_result * res;
@@ -971,6 +973,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (logits_top_k != other.logits_top_k) {
             return false;
         }
 
@@ -1082,6 +1088,9 @@ public:
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
 
+    ggml_tensor * t_topk_logits = nullptr; // [K, n_outputs] F32
+    ggml_tensor * t_topk_ids    = nullptr; // [K, n_outputs] I32
+
     std::vector<ggml_tensor *> t_sampling_all;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
@@ -1190,6 +1199,7 @@ struct llm_graph_context {
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    const int32_t logits_top_k;
 
     const llm_graph_cb & cb_func;
 

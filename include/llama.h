@@ -1488,6 +1488,11 @@ extern "C" {
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
 
+    // Set a batched GPU top-k logits pre-filter for a sequence (k <= 0 disables).
+    // When all output tokens in a ubatch belong to sequences with k > 0 (and no per-seq backend sampler is active),
+    // the backend runs a single batched ggml_top_k and copies only [max_k, n_outputs] logits + ids to host.
+    LLAMA_API void llama_set_logits_top_k(struct llama_context * ctx, llama_seq_id seq_id, int32_t k);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);

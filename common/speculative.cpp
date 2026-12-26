@@ -1175,6 +1175,7 @@ protected:
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
+    virtual bool needs_context_features() const { return false; }
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
 
 public:
@@ -1245,6 +1246,69 @@ public:
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+
+        // When injecting directly from the target's device buffer without per-seq host feature
+        // readback (DFlash / DFlash2), pack all active sequences into as few ubatch-sized
+        // llama_process(ctx_dft) calls as possible instead of one small call per sequence.
+        if (use_dev_features && !needs_context_features()) {
+            batch_inject.clear();
+            auto flush_inject = [&]() -> bool {
+                if (batch_inject.size() == 0) {
+                    return true;
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (rc != 0) {
+                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n",
+                            __func__, rc, (int) batch_inject.size());
+                    return false;
+                }
+                batch_inject.clear();
+                return true;
+            };
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+
+                const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                if (has_embeddings && n_rows > 1 && pos_pinned) {
+                    continue;
+                }
+
+                int32_t start_offset = 0;
+                if (swa_bound > 0) {
+                    const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    start_offset = n_rows;
+                    while (start_offset > 0 &&
+                            (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                        --start_offset;
+                    }
+                    if (start_offset > 0) {
+                        const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                        const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                        if (p_last >= 0 && p_first != p_last + 1) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        }
+                    }
+                }
+
+                for (int32_t offset = start_offset; offset < n_rows; ++offset) {
+                    const int32_t   row        = i_batch_beg[seq_id] + offset;
+                    const llama_pos p          = batch_in.tokens[row].pos[0];
+                    const llama_pos pos_arr[4] = { p, p, p, 0 };
+                    batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                    if ((int32_t) batch_inject.size() >= n_ubatch) {
+                        if (!flush_inject()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            return flush_inject();
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -1486,6 +1550,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
+    bool needs_context_features() const override { return has_markov_context; }
+
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         if (!has_markov_context) {
             return;
@@ -1881,6 +1947,8 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
+    bool needs_context_features() const override { return true; }
+
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);
