@@ -103,6 +103,9 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);
 
+// returns > 0 if the sampler chain can be pre-filtered by batched GPU top-k of that size without changing results
+int32_t common_sampler_get_gpu_top_k(const struct common_sampler * gsmpl, const struct llama_vocab * vocab);
+
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
 

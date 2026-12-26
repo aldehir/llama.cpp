@@ -897,6 +897,85 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
     return res;
 }
 
+int32_t common_sampler_get_gpu_top_k(const struct common_sampler * gsmpl, const struct llama_vocab * vocab) {
+    if (!gsmpl || !vocab) {
+        return 0;
+    }
+    if (gsmpl->grmr || gsmpl->rbudget) {
+        return 0;
+    }
+    const auto & p = gsmpl->params;
+    if (p.mirostat != 0) {
+        return 0;
+    }
+    if (!p.logit_bias.empty()) {
+        return 0;
+    }
+    int32_t n_suppress = 0;
+    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    if (n_suppress > 0) {
+        return 0;
+    }
+
+    constexpr int32_t k_max = 256;
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    for (const auto & cnstr : p.samplers) {
+        switch (cnstr) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier != 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (p.top_n_sigma > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                if (p.top_k > 0 && p.top_k <= k_max && p.top_k < n_vocab) {
+                    return p.top_k;
+                }
+                // top_k <= 0 is a no-op; continue checking if greedy follows immediately
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (p.typ_p < 1.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (p.top_p < 1.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (p.min_p > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (p.xtc_probability > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (p.temp <= 0.0f && p.dynatemp_range == 0.0f) {
+                    return 1; // pure greedy -> argmax
+                }
+                return 0;
+            default:
+                return 0;
+        }
+    }
+
+    return 0;
+}
+
 llama_token common_sampler_last(const struct common_sampler * gsmpl) {
     return gsmpl->prev.rat(0);
 }

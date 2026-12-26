@@ -2755,6 +2755,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
+        float s0 = 1.0f, b0 = 0.0f, s1 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+        memcpy(&s0, (const float *) node->op_params + 0, sizeof(float));
+        memcpy(&b0, (const float *) node->op_params + 1, sizeof(float));
+        memcpy(&s1, (const float *) cgraph->nodes[i + 1]->op_params + 0, sizeof(float));
+        memcpy(&b1, (const float *) cgraph->nodes[i + 1]->op_params + 1, sizeof(float));
+        memcpy(&b2, (const float *) cgraph->nodes[i + 3]->op_params + 1, sizeof(float));
+        if (b0 == 0.0f && b1 == 0.0f && b2 == 0.0f && node->src[0]->type == GGML_TYPE_F32 && cgraph->nodes[i + 3]->type == GGML_TYPE_F32) {
+            ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 3], node, s1);
+            return 3;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;

@@ -1640,6 +1640,8 @@ void llm_graph_result::reset() {
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
+    t_topk_logits = nullptr;
+    t_topk_ids    = nullptr;
     t_sampling_all.clear();
     t_moe_ids.clear();
 
@@ -1703,6 +1705,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
         }
+    }
+    if (t_topk_logits != nullptr) {
+        ggml_set_output(t_topk_logits);
+    }
+    if (t_topk_ids != nullptr) {
+        ggml_set_output(t_topk_ids);
     }
 }
 
@@ -1810,6 +1818,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    logits_top_k     (params.logits_top_k),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -4974,7 +4983,26 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (!res->t_logits) {
+        return;
+    }
+
+    if (samplers.empty()) {
+        if (logits_top_k > 0 && logits_top_k < res->t_logits->ne[0]) {
+            const int64_t n_rows = res->t_logits->ne[1];
+            ggml_tensor * topk_ids = ggml_top_k(ctx0, res->t_logits, logits_top_k);
+            ggml_set_name(topk_ids, "batched_topk_ids");
+            ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_rows);
+            ggml_tensor * topk_vals = ggml_reshape_2d(ctx0,
+                    ggml_get_rows(ctx0, logits_rows, topk_ids), logits_top_k, n_rows);
+            ggml_set_name(topk_vals, "batched_topk_logits");
+
+            res->t_topk_ids    = topk_ids;
+            res->t_topk_logits = topk_vals;
+
+            ggml_build_forward_expand(gf, topk_ids);
+            ggml_build_forward_expand(gf, topk_vals);
+        }
         return;
     }
 

@@ -1598,12 +1598,16 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
 float * llama_context::get_sampled_logits_ith(int32_t idx) {
     output_reorder();
 
-    if (!sampling.logits.has_data()) {
-        return nullptr;
-    }
-
     try {
         const int64_t row = output_resolve_row(idx);
+        if (sampling.topk_logits.has_data() &&
+            (size_t) row < sampling.topk_count.size() &&
+            sampling.topk_count[row] > 0) {
+            return sampling.topk_logits.data + sampling.topk_offset[row];
+        }
+        if (!sampling.logits.has_data()) {
+            return nullptr;
+        }
         if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
             return nullptr;
         }
@@ -1619,6 +1623,11 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
 
     try {
         const int64_t row = output_resolve_row(idx);
+        if (sampling.topk_candidates.has_data() &&
+            (size_t) row < sampling.topk_count.size() &&
+            sampling.topk_count[row] > 0) {
+            return sampling.topk_candidates.data + sampling.topk_offset[row];
+        }
         if (sampling.candidates.has_data() &&
             (size_t) row < sampling.candidates_count.size() &&
             sampling.candidates_count[row] > 0) {
@@ -1635,12 +1644,16 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
 size_t llama_context::get_sampled_candidates_count(int32_t idx) {
     output_reorder();
 
-    if (!sampling.candidates.has_data()) {
-        return 0;
-    }
-
     try {
         const int64_t row = output_resolve_row(idx);
+        if (sampling.topk_candidates.has_data() &&
+            (size_t) row < sampling.topk_count.size() &&
+            sampling.topk_count[row] > 0) {
+            return sampling.topk_count[row];
+        }
+        if (!sampling.candidates.has_data()) {
+            return 0;
+        }
         if ((size_t) row >= sampling.candidates_count.size()) {
             return 0;
         }
@@ -1654,12 +1667,16 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
 size_t llama_context::get_sampled_logits_count(int32_t idx) {
     output_reorder();
 
-    if (!sampling.logits.has_data()) {
-        return model.vocab.n_tokens();
-    }
-
     try {
         const int64_t row = output_resolve_row(idx);
+        if (sampling.topk_logits.has_data() &&
+            (size_t) row < sampling.topk_count.size() &&
+            sampling.topk_count[row] > 0) {
+            return sampling.topk_count[row];
+        }
+        if (!sampling.logits.has_data()) {
+            return model.vocab.n_tokens();
+        }
         if ((size_t) row >= sampling.logits_count.size()) {
             return 0;
         }
@@ -2114,6 +2131,22 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     sched_need_reserve = true;
 
     return true;
+}
+
+void llama_context::set_logits_top_k(llama_seq_id seq_id, int32_t k) {
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return;
+    }
+    const bool was_empty = sampling.logits_top_k_seq.empty();
+    if (k > 0 && k <= sampling_info::TOPK_MAX && k < (int32_t) model.vocab.n_tokens()) {
+        sampling.logits_top_k_seq[seq_id] = k;
+    } else {
+        sampling.logits_top_k_seq.erase(seq_id);
+    }
+    const bool is_empty = sampling.logits_top_k_seq.empty();
+    if (was_empty != is_empty) {
+        sched_need_reserve = true;
+    }
 }
 
 void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
@@ -2723,6 +2756,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    size_t  topk_buf_used  = 0;
 
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
@@ -2827,8 +2861,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        // extract logits (or compact batched top-k logits + candidate ids when enabled)
+        if (res->t_topk_logits && res->t_topk_ids && n_outputs > 0 && sampling.topk_logits.has_data() && sampling.topk_candidates.has_data()) {
+            const uint32_t K = (uint32_t) res->t_topk_logits->ne[0];
+            GGML_ASSERT(res->t_topk_logits->ne[1] == n_outputs);
+            GGML_ASSERT(res->t_topk_ids->ne[0] == K && res->t_topk_ids->ne[1] == n_outputs);
+            const size_t n_elems = (size_t) n_outputs * K;
+            GGML_ASSERT(topk_buf_used + n_elems <= sampling.topk_logits.size);
+            GGML_ASSERT(topk_buf_used + n_elems <= sampling.topk_candidates.size);
+
+            ggml_backend_t backend_vals = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_topk_logits);
+            ggml_backend_t backend_ids  = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_topk_ids);
+            GGML_ASSERT(backend_vals != nullptr && backend_ids != nullptr);
+
+            ggml_backend_tensor_get_async(backend_vals, res->t_topk_logits, sampling.topk_logits.data     + topk_buf_used, 0, n_elems * sizeof(float));
+            ggml_backend_tensor_get_async(backend_ids,  res->t_topk_ids,    sampling.topk_candidates.data + topk_buf_used, 0, n_elems * sizeof(llama_token));
+
+            for (int64_t r = 0; r < n_outputs; ++r) {
+                sampling.topk_offset[n_outputs_prev + r] = topk_buf_used + (size_t) r * K;
+                sampling.topk_count [n_outputs_prev + r] = K;
+            }
+            topk_buf_used += n_elems;
+        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            if (!sampling.topk_count.empty()) {
+                for (int64_t r = 0; r < n_outputs; ++r) {
+                    sampling.topk_count[n_outputs_prev + r] = 0;
+                }
+            }
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3081,6 +3140,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
+    const bool has_topk = has_logits && !has_sampling && !sampling.logits_top_k_seq.empty();
+    const size_t topk_elems = has_topk ? (size_t) sampling_info::TOPK_MAX * n_outputs_max : 0;
+    backend_float_count += topk_elems;
+    backend_token_count += topk_elems;
 
     if (output_ids.empty()) {
         // init, never resized afterwards
@@ -3186,6 +3249,22 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.candidates_count.clear();
     }
 
+    if (has_topk) {
+        sampling.topk_logits = {(float *) (base + offset), topk_elems};
+        offset += sampling.topk_logits.size * sizeof(float);
+
+        sampling.topk_candidates = {(llama_token *) (base + offset), topk_elems};
+        offset += sampling.topk_candidates.size * sizeof(llama_token);
+
+        sampling.topk_count.assign(n_outputs_max, 0);
+        sampling.topk_offset.assign(n_outputs_max, 0);
+    } else {
+        sampling.topk_logits     = {nullptr, 0};
+        sampling.topk_candidates = {nullptr, 0};
+        sampling.topk_count.clear();
+        sampling.topk_offset.clear();
+    }
+
     // set all ids as invalid (negative)
     std::fill(output_ids.begin(), output_ids.end(), -1);
 
@@ -3242,10 +3321,20 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        const bool both_topk =
+            !sampling.topk_count.empty() &&
+            i0 < sampling.topk_count.size() && i1 < sampling.topk_count.size() &&
+            sampling.topk_count[i0] > 0 && sampling.topk_count[i1] > 0;
+
+        if (logits.size > 0 && !both_topk) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
+        }
+
+        if (!sampling.topk_count.empty() && i0 < sampling.topk_count.size() && i1 < sampling.topk_count.size()) {
+            std::swap(sampling.topk_count[i0],  sampling.topk_count[i1]);
+            std::swap(sampling.topk_offset[i0], sampling.topk_offset[i1]);
         }
 
         if (embd.size > 0) {
@@ -3495,6 +3584,39 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    int32_t ubatch_top_k = 0;
+    if (sampling.samplers.empty() && !sampling.logits_top_k_seq.empty() &&
+        model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && n_outputs > 0) {
+        const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+        if (res == gf_res_reserve.get()) {
+            ubatch_top_k = std::min<int32_t>(sampling_info::TOPK_MAX, std::max<int32_t>(1, n_vocab - 1));
+        } else if (ubatch.output != nullptr && ubatch.seq_id != nullptr) {
+            bool all_ok = true;
+            int32_t max_k = 0;
+            for (uint32_t i = 0; i < ubatch.n_tokens && all_ok; ++i) {
+                if (!ubatch.output[i]) {
+                    continue;
+                }
+                if (ubatch.n_seq_id[i] <= 0) {
+                    all_ok = false;
+                    break;
+                }
+                for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                    const auto it = sampling.logits_top_k_seq.find(ubatch.seq_id[i][j]);
+                    if (it == sampling.logits_top_k_seq.end() || it->second <= 0 ||
+                        it->second > sampling_info::TOPK_MAX || it->second >= n_vocab) {
+                        all_ok = false;
+                        break;
+                    }
+                    max_k = std::max(max_k, it->second);
+                }
+            }
+            if (all_ok) {
+                ubatch_top_k = max_k;
+            }
+        }
+    }
+
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
@@ -3514,6 +3636,7 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
+        /*.logits_top_k =*/ ubatch_top_k,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
@@ -5308,6 +5431,10 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
     return ctx->set_sampler(seq_id, smpl);
+}
+
+void llama_set_logits_top_k(llama_context * ctx, llama_seq_id seq_id, int32_t k) {
+    ctx->set_logits_top_k(seq_id, k);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

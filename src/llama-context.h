@@ -143,6 +143,8 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
+    void set_logits_top_k(llama_seq_id seq_id, int32_t k);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -389,6 +391,8 @@ private:
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
+        static constexpr int32_t TOPK_MAX = 256;
+
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -400,6 +404,13 @@ private:
         std::vector<uint32_t> logits_count;
         std::vector<uint32_t> probs_count;
         std::vector<uint32_t> candidates_count;
+
+        // batched GPU top-k pre-filter state (used when samplers.empty())
+        std::map<llama_seq_id, int32_t> logits_top_k_seq;
+        buffer_view<float>              topk_logits     = {nullptr, 0};
+        buffer_view<llama_token>        topk_candidates = {nullptr, 0};
+        std::vector<uint32_t>           topk_count;
+        std::vector<size_t>             topk_offset;
 
         // optimization
         std::vector<llama_token> token_ids_full_vocab;

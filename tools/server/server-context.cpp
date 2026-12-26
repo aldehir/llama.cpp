@@ -564,6 +564,7 @@ struct server_slot {
         n_predict_max = -1;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
+        llama_set_logits_top_k(ctx_tgt, id, 0);
 
         // clear alora start
         alora_invocation_start = -1;
@@ -708,7 +709,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    int get_n_draft_max(bool clamp_remaining = true) const {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -720,7 +721,7 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        if (n_remaining() > 0) {
+        if (clamp_remaining && n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
@@ -1218,6 +1219,10 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    // alternate between decode-only and chunked prefill-only batches when both are active
+    // so unified KV cache keeps equal_seqs=true (compact per-seq kv_rows) on decode waves
+    bool last_batch_was_prefill = false;
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
@@ -2343,9 +2348,19 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                llama_set_logits_top_k(ctx_tgt, slot.id, 0);
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                static const bool enable_gpu_topk = []() {
+                    const char * env = getenv("LLAMA_GPU_TOPK_PREFILTER");
+                    return env == nullptr || atoi(env) != 0;
+                }();
+                int32_t gpu_top_k = 0;
+                if (enable_gpu_topk && !need_pre_sample_logits && task.type == SERVER_TASK_TYPE_COMPLETION) {
+                    gpu_top_k = common_sampler_get_gpu_top_k(slot.smpl.get(), llama_model_get_vocab(model_tgt));
+                }
+                llama_set_logits_top_k(ctx_tgt, slot.id, gpu_top_k);
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2414,8 +2429,9 @@ private:
         }
         slot.has_next_token = true;
 
-        // check if there is incomplete UTF-8 character at the end
-        bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
+        // check if there is incomplete UTF-8 character at the end (only scan unsent suffix, O(1) per token)
+        const size_t utf8_pos = std::min(slot.n_sent_text, slot.generated.text.size());
+        bool incomplete = validate_utf8(slot.generated.text.substr(utf8_pos)) < (slot.generated.text.size() - utf8_pos);
 
         // search stop word and delete it
         if (!incomplete) {
@@ -4193,11 +4209,36 @@ private:
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
+        // Separate decode waves from prompt prefills when multiple slots are active under unified KV cache:
+        // mixing prompt tokens into an equal-length speculative decode batch collapses kv_rows slices from N -> 1,
+        // inflating attention over all active slots' KV cells by 10x+.
+        static const bool separate_prefill_decode = []() {
+            const char * env = getenv("LLAMA_SEPARATE_PREFILL_DECODE");
+            return env == nullptr || atoi(env) != 0;
+        }();
+
+        int n_gen_ready    = 0;
+        int n_prompt_ready = 0;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                continue;
+            }
+            if (slot.state == SLOT_STATE_GENERATING) {
+                n_gen_ready++;
+            } else if (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                n_prompt_ready++;
+            }
+        }
+
+        const bool want_separate = separate_prefill_decode && params_base.kv_unified && n_gen_ready >= 2 && n_prompt_ready > 0;
+        const bool run_prefill_only = want_separate && !last_batch_was_prefill;
+        const bool run_decode_only  = want_separate &&  last_batch_was_prefill;
+
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
         // determine which slots are generating and drafting
-        iterate(slots, [&](server_slot & slot) {
+        if (!run_prefill_only) iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
@@ -4221,7 +4262,10 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                // Keep uniform draft length across concurrent slots under unified KV cache so
+                // ubatch.equal_seqs() stays true even when one slot nears max_tokens.
+                const bool clamp_rem = !(params_base.kv_unified && n_gen_ready >= 2);
+                const int n_draft_max = slot.get_n_draft_max(clamp_rem);
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4332,15 +4376,20 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        // When interleaving chunked prefill with active decoding slots, cap each prefill turn
+        // so long prompts do not stall active decode waves; allow 2*n_ubatch when most slots are still prefilling.
+        const int32_t prefill_cap = (n_prompt_ready > n_gen_ready) ? (2 * n_ubatch) : n_ubatch;
+        const int32_t n_batch_prompt = run_prefill_only ? std::min(n_batch, prefill_cap) : n_batch;
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.size() == 0) {
+        // next, batch any pending prompts without exceeding n_batch_prompt
+        if (!run_decode_only && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= n_batch_prompt) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4755,7 +4804,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && slot.task->params.cache_prompt;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4829,7 +4878,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4968,6 +5017,12 @@ private:
                     slot_batched = &slot;
                 }
             });
+        }
+
+        if (want_separate) {
+            last_batch_was_prefill = run_prefill_only;
+        } else {
+            last_batch_was_prefill = false;
         }
     }
 
@@ -5389,9 +5444,14 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5417,11 +5477,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5485,7 +5540,8 @@ private:
             }
 
             // add accepted tokens to the prompt
-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            const int32_t n_prompt_base = slot.prompt.n_tokens() - (int32_t) n_draft;
+            slot.prompt.tokens.keep_first(n_prompt_base);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token
@@ -5508,6 +5564,10 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    if (i + 1 < ids.size()) {
+                        slot.prompt.tokens.keep_first(n_prompt_base + (int32_t) i);
+                        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                    }
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
