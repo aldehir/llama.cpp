@@ -3433,6 +3433,19 @@ private:
                         }
                     }
                 } break;
+            case SERVER_TASK_TYPE_STOP:
+                {
+                    for (auto & slot : slots) {
+                        if (slot.is_processing() && slot.task && slot.task->id == task.id_target) {
+                            slot.stop           = STOP_TYPE_EOS;
+                            slot.has_next_token = false;
+                            slot.print_timings();
+                            send_final_response(slot);
+                            slot.release();
+                            break;
+                        }
+                    }
+                } break;
             case SERVER_TASK_TYPE_CONTROL:
                 {
                     auto res = std::make_unique<server_task_result_control>();

@@ -578,7 +578,12 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()> 
                 // update the generation state if needed
                 const size_t idx = result->index;
                 GGML_ASSERT(idx < states.size());
-                result->update(states[idx]);
+                if (!result->update(states[idx])) {
+                    server_task stop_task(SERVER_TASK_TYPE_STOP);
+                    stop_task.id        = queue_tasks.get_new_id();
+                    stop_task.id_target = result->id;
+                    queue_tasks.post(std::move(stop_task), true);
+                }
             }
             if (result->is_stop()) {
                 received_count++;

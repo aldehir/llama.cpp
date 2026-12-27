@@ -162,11 +162,26 @@ common_chat_msg task_result_state::update_chat_msg(
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
+    if (parse_error) {
+        return chat_msg;
+    }
+
     auto msg_prv_copy = chat_msg;
-    auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+    common_chat_msg new_msg;
+    try {
+        new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+    } catch (const std::exception & e) {
+        if (msg_prv_copy.empty()) {
+            throw;
+        }
+        SRV_WRN("chat parse error during streaming, stopping generation: %s\n", e.what());
+        parse_error = true;
+        return chat_msg;
+    }
+
     if (!new_msg.empty()) {
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
-        chat_msg = new_msg;
+        chat_msg = std::move(new_msg);
         auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
 
         if (!filter_tool_calls) {
@@ -1069,11 +1084,12 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 //
 // server_task_result_cmpl_partial
 //
-void server_task_result_cmpl_partial::update(task_result_state & state) {
+bool server_task_result_cmpl_partial::update(task_result_state & state) {
     is_updated = true;
     if (is_begin) {
-        return; // begin marker only flushes headers, skip parsing
+        return true; // begin marker only flushes headers, skip parsing
     }
+    const bool had_error = state.parse_error;
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
@@ -1109,6 +1125,8 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
             state.oai_resp_fc_id = diff.tool_call_delta.id;
         }
     }
+
+    return had_error || !state.parse_error;
 }
 
 json server_task_result_cmpl_partial::to_json() {
