@@ -482,7 +482,7 @@ struct common_chat_generation_params {
         return constraints == COMMON_CHAT_CONSTRAIN_TOOLS && !tool_choice.is_required();
     }
 
-    common_chat_constraints get_constraints() const {
+    common_chat_constraints get_constraints(bool supports_parallel_tool_calls = true) const {
         if (has_active_tools() && tool_choice.is_required()) {
             return COMMON_CHAT_CONSTRAIN_TOOLS;
         }
@@ -492,7 +492,7 @@ struct common_chat_generation_params {
         if (has_active_tools() && (
                 tool_grammar != COMMON_TOOL_GRAMMAR_OFF ||
                 !tool_choice.allowed.empty() ||
-                !parallel_tool_calls ||
+                (supports_parallel_tool_calls && !parallel_tool_calls) ||
                 has_strict_tool())) {
             return COMMON_CHAT_CONSTRAIN_TOOLS;
         }

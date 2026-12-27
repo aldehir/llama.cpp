@@ -2,6 +2,265 @@
 
 namespace {
 
+using parser = common_peg_parser;
+
+// GPT-OSS (Harmony) PEG grammar
+//
+// Tokens: <|start|>, <|end|>, <|channel|>, <|constrain|>, <|message|>
+//
+// Common:
+//   start       ::= <|start|> "assistant"
+//   end         ::= <|end|>
+//   commentary  ::= "commentary" / "comment"
+//   channel     ::= <|channel|> (commentary / "analysis")
+//   constraint  ::= ([ ]* <|constrain|> [A-Za-z0-9_=-]+ / [ ]+ [A-Za-z0-9_-]+)?
+//   stray_comm  ::= (<|channel|> "commentary" " to=assistant"?)?
+//   analysis    ::= stray_comm <|channel|> "analysis" <|message|> #reasoning(~until(<|end|>)) <|end|>
+//   preamble    ::= <|channel|> commentary <|message|> #content(~until(<|end|>)) <|end|>
+//   aside       ::= preamble / analysis
+//   final       ::= stray_comm <|channel|> "final" constraint <|message|> #content(~until(<|end|>))
+//   unsolicited ::= @atomic(channel? " to=" ~until(<|end|>) <|end|>)
+//
+// Plain:
+//   root        ::= (start aside)* start (final / unsolicited)
+//
+// Response format:
+//   root            ::= (start analysis)* start response_format
+//   response_format ::= <|channel|> "final" constraint <|message|> #content(schema(json))
+//
+// Tools (constrained):
+//   root         ::= (start analysis)? tool_call                                      (tool_choice=required)
+//   root         ::= (start aside)* (tool_call / start final)                         (tool_choice=auto)
+//   tool_call    ::= tool_in_role / tool_in_channel / tool_in_channel_bare
+//   tool_in_role[trigger: start #tool_open(" to=functions.")]
+//                ::= (@atomic(#tool_name(NAME) channel constraint <|message|>)
+//                    #tool_args(schema / json_object))+
+//   tool_in_channel[trigger: start channel #tool_open(" to=functions.")]
+//                ::= (@atomic(#tool_name(NAME) constraint <|message|>)
+//                    #tool_args(schema / json_object))+
+//   tool_in_channel_bare
+//                ::= start channel #tool_open(" to=")
+//                    (@atomic(#tool_name(NAME) constraint <|message|>)
+//                    #tool_args(schema / json_object))+
+//
+// Tools (unconstrained, --tool-grammar off):
+//   root           ::= (start aside)* start (tool_any / final / unsolicited / #content(~until(<|end|>)))
+//   tool_any       ::= #tool(#tool_open(tool_ns_open / tool_bare_open)
+//                      @commit ws #tool_args(json_object_committed) ws $)
+//   tool_ns_open   ::= (" to=functions." #tool_name(NAME_ANY) channel constraint <|message|>) /
+//                      (channel " to=functions." #tool_name(NAME_ANY) constraint <|message|>)
+//   tool_bare_open ::= ((" to=" #tool_name(NAME_ANY) channel constraint <|message|>) /
+//                      (channel " to=" #tool_name(NAME_ANY) constraint <|message|>)) &(ws "{")
+//   NAME_STOP      ::= " " / "\t" / "\r" / "\n" / <|channel|> / <|constrain|> / <|message|> / <|end|>
+//   NAME_ANY       ::= !NAME_STOP ~until(NAME_STOP)
+
+struct gpt_oss_parser_builder {
+    common_chat_peg_builder &             p;
+    const common_chat_generation_params & inputs;
+    common_chat_constraints               constraints;
+
+    parser build() {
+        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
+            return build_response_format();
+        }
+        if (constraints & COMMON_CHAT_CONSTRAIN_TOOLS) {
+            return build_tools_constrained();
+        }
+        return inputs.has_active_tools() ? build_tools_unconstrained() : build_plain();
+    }
+
+  private:
+    bool extract_reasoning() const {
+        return inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    }
+
+    parser start_token()     { return p.token("<|start|>"); }
+    parser end_token()       { return p.token("<|end|>"); }
+    parser channel_token()   { return p.token("<|channel|>"); }
+    parser constrain_token() { return p.token("<|constrain|>"); }
+    parser message_token()   { return p.token("<|message|>"); }
+
+    parser start_assistant() {
+        return start_token() + p.literal("assistant");
+    }
+
+    parser start() {
+        return p.rule("start", [&]() {
+            return start_assistant();
+        });
+    }
+
+    parser end() {
+        return p.rule("end", [&]() {
+            return end_token();
+        });
+    }
+
+    parser msg_content() {
+        return p.rule("message-content", [&]() {
+            return p.until(end_token());
+        });
+    }
+
+    // gpt-oss-120b sometimes writes "comment" instead of "commentary" (#34156)
+    parser commentary() {
+        return p.literal("commentary") | p.literal("comment");
+    }
+
+    parser channel() {
+        return channel_token() + (commentary() | p.literal("analysis"));
+    }
+
+    parser constraint() {
+        auto constrain_type  = p.chars("[A-Za-z0-9_-]", 1, -1);
+        // After <|constrain|> the type can be key=value, e.g. response_format=markdown
+        auto constrain_value = p.chars("[A-Za-z0-9_=-]", 1, -1);
+        return p.optional(
+            (p.chars("[ ]", 0, -1) + constrain_token() + constrain_value) |
+            (p.chars("[ ]", 1, -1) + constrain_type));
+    }
+
+    // Occasionally, gpt-oss-20b will prefix channels with this commentary
+    parser stray_commentary() {
+        return p.optional(channel_token() + p.literal("commentary") + p.optional(p.literal(" to=assistant")));
+    }
+
+    parser start_analysis() {
+        return stray_commentary() + channel_token() + p.literal("analysis") + message_token();
+    }
+
+    parser analysis() {
+        return p.rule("analysis", [&]() {
+            if (extract_reasoning()) {
+                return start_analysis() + p.reasoning(msg_content()) + end();
+            }
+            return p.atomic(p.content(start_analysis())) + p.content(msg_content() + end());
+        });
+    }
+
+    parser preamble() {
+        return p.rule("preamble", [&]() {
+            return channel_token() + commentary() + message_token() + p.content(msg_content()) + end();
+        });
+    }
+
+    parser aside() {
+        return p.rule("any", [&]() {
+            return preamble() | analysis();
+        });
+    }
+
+    parser final_msg() {
+        return p.rule("final", [&]() {
+            return stray_commentary() + channel_token() + p.literal("final") + constraint() + message_token() + p.content(msg_content());
+        });
+    }
+
+    // Consume any unsolicited tool calls, e.g. builtin functions
+    parser unsolicited() {
+        return p.rule("unsolicited", [&]() {
+            return p.atomic(p.optional(channel()) + p.literal(" to=") + msg_content() + end());
+        });
+    }
+
+    parser build_response_format() {
+        auto response_format = p.rule("response-format", [&]() {
+            return channel_token() + p.literal("final") + constraint() + message_token() +
+                   p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+        });
+        return p.zero_or_more(start() + analysis()) + start() + response_format;
+    }
+
+    parser build_plain() {
+        return p.zero_or_more(start() + aside()) + start() + (final_msg() | unsolicited());
+    }
+
+    parser tool_args_constrained(size_t tool_index, const json & function) {
+        if (inputs.is_tool_strict(tool_index)) {
+            const auto params = common_chat_tool_parameters(function);
+            return p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", params));
+        }
+        return p.tool_args(p.json_object());
+    }
+
+    parser build_tools_constrained() {
+        auto in_role    = p.choice();
+        auto in_channel = p.choice();
+
+        if (inputs.allow_undeclared_tools()) {
+            auto func_name = p.tool_name(p.chars("[^ \\t\\r\\n<]", 1, -1));
+            auto args      = p.tool_args(p.json_object());
+            in_role        = p.rule("tool-any-in-role",
+                p.atomic(func_name + channel() + constraint() + message_token()) + args);
+            in_channel     = p.rule("tool-any-in-channel",
+                p.atomic(func_name + constraint() + message_token()) + args);
+        } else {
+            common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
+                const auto & function = tool.at("function");
+                std::string  name     = function.at("name");
+
+                auto func_name = p.tool_name(p.literal(name));
+                auto args      = tool_args_constrained(tool_index, function);
+
+                // recipient in role header
+                //   <|start|>assistant to=functions.NAME<|channel|>(commentary|comment|analysis)[constraint]<|message|>ARGS
+                in_role |= p.rule("tool-" + std::to_string(tool_index) + "-in-role",
+                    p.atomic(func_name + channel() + constraint() + message_token()) + args);
+
+                // recipient in channel header
+                //   <|start|>assistant<|channel|>(commentary|comment|analysis) to=functions.NAME[constraint]<|message|>ARGS
+                in_channel |= p.rule("tool-" + std::to_string(tool_index) + "-in-channel",
+                    p.atomic(func_name + constraint() + message_token()) + args);
+            });
+        }
+
+        // The recipient prefix is the trigger, so the grammar constrains the name that follows it
+        auto to_functions = p.tool_open(p.literal(" to=functions."));
+        auto tool_call    = p.choice({
+            p.trigger_rule("tool-call-in-role",    start_assistant() + to_functions,             in_role),
+            p.trigger_rule("tool-call-in-channel", start_assistant() + channel() + to_functions, in_channel),
+            // gpt-oss-120b sometimes omits the functions namespace. Not a trigger: " to=" alone would also constrain " to=assistant"
+            p.rule("tool-call-in-channel-bare",    start_assistant() + channel() + p.tool_open(p.literal(" to=")) + in_channel),
+        });
+
+        if (inputs.tool_choice.is_required()) {
+            // Limit to a single analysis channel before a tool call.
+            return p.optional(start() + analysis()) + tool_call;
+        }
+
+        return p.zero_or_more(start() + aside()) + (tool_call | (start() + final_msg()));
+    }
+
+    parser any_tool() {
+        return p.rule("tool-any", [&]() {
+            auto name_stop = p.choice({
+                p.literal(" "), p.literal("\t"), p.literal("\r"), p.literal("\n"),
+                channel_token(), constrain_token(), message_token(), end_token()
+            });
+            auto any_name  = p.negate(name_stop) + p.until(name_stop);
+
+            auto ns_open = p.choice({
+                p.literal(" to=functions.") + p.tool_name(any_name) + channel() + constraint() + message_token(),
+                channel() + p.literal(" to=functions.") + p.tool_name(any_name) + constraint() + message_token()
+            });
+
+            auto bare_open = p.choice({
+                p.literal(" to=") + p.tool_name(any_name) + channel() + constraint() + message_token(),
+                channel() + p.literal(" to=") + p.tool_name(any_name) + constraint() + message_token()
+            }) + p.peek(p.space() + p.literal("{"));
+
+            auto opener = p.tool_open(ns_open | bare_open);
+            return p.tool(opener + p.commit() + p.space() + p.tool_args(p.json_object(/* committed = */ true)) + p.space() + p.end());
+        });
+    }
+
+    parser build_tools_unconstrained() {
+        return p.zero_or_more(start() + aside()) + start() + (
+            any_tool() | final_msg() | unsolicited() | p.content(msg_content())
+        );
+    }
+};
+
 struct gpt_oss_dialect final : common_chat_dialect {
     const char * name() const override { return "GPT-OSS"; }
 
@@ -74,92 +333,18 @@ common_chat_params gpt_oss_dialect::init(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
-    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    // GPT-OSS natively terminates each tool call on EOG (<|call|>), so parallel_tool_calls=false does not need a grammar to enforce single-call output.
+    const auto constraints = inputs.get_constraints(/* supports_parallel_tool_calls = */ false);
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
-        auto start_assistant = p.token("<|start|>") + p.literal("assistant");
-        auto start           = p.rule("start", start_assistant);
-        auto end             = p.rule("end", p.token("<|end|>"));
-        auto content         = p.rule("message-content", p.until(p.token("<|end|>")));
-        auto channel         = p.token("<|channel|>") + (p.literal("commentary") | p.literal("analysis"));
-        auto constrain_type  = p.chars("[A-Za-z0-9_-]", 1, -1);
-        auto constraint      = p.optional(p.chars("[ ]", 1, -1) + p.optional(p.token("<|constrain|>")) + constrain_type);
-
-        // Occasionally, gpt-oss-20b will prefix channels with this commentary
-        auto stray_commentary = p.optional(p.token("<|channel|>") + p.literal("commentary") + p.optional(p.literal(" to=assistant")));
-        auto start_analysis = stray_commentary + p.token("<|channel|>") + p.literal("analysis") + p.token("<|message|>");
-
-        if (extract_reasoning) {
-            p.rule("analysis", start_analysis + p.reasoning(content) + end);
-        } else {
-            p.rule("analysis", p.content(start_analysis + content + end));
-        }
-
-        auto analysis = p.ref("analysis");
-        auto preamble = p.rule("preamble", p.token("<|channel|>") + p.literal("commentary") + p.token("<|message|>") + p.content(content) + end);
-        auto final_msg = p.rule("final", stray_commentary + p.token("<|channel|>") + p.literal("final") + constraint + p.token("<|message|>") + p.content(content));
-
-        // Consume any unsolicited tool calls, e.g. builtin functions
-        auto unsolicited = p.rule("unsolicited", p.atomic(p.optional(channel) + p.literal(" to=") + content + end));
-
-        auto any = p.rule("any", preamble | analysis);
-
-        if (has_response_format) {
-            auto response_format = p.rule("response-format",
-                p.token("<|channel|>") + p.literal("final") + constraint + p.token("<|message|>") +
-                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
-
-            return p.zero_or_more(start + analysis) + start + response_format;
-        }
-
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto in_role    = p.choice();
-            auto in_channel = p.choice();
-
-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
-                const auto & function = tool.at("function");
-                std::string  name     = function.at("name");
-                const auto   params   = common_chat_tool_parameters(function);
-
-                auto func_name  = p.tool_name(p.literal(name));
-                auto args       = p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", params));
-
-                // recipient in role header
-                //   <|start|>assistant to=functions.NAME<|channel|>(commentary|analysis)[constraint]<|message|>ARGS
-                in_role |= p.rule("tool-" + std::to_string(tool_index) + "-in-role",
-                    p.atomic(func_name + channel + constraint + p.token("<|message|>")) + args);
-
-                // recipient in channel header
-                //   <|start|>assistant<|channel|>(commentary|analysis) to=functions.NAME[constraint]<|message|>ARGS
-                in_channel |= p.rule("tool-" + std::to_string(tool_index) + "-in-channel",
-                    p.atomic(func_name + constraint + p.token("<|message|>")) + args);
-            });
-
-            // The recipient prefix is the trigger, so the grammar constrains the name that follows it
-            auto to_functions = p.tool_open(p.literal(" to=functions."));
-            auto tool_call = p.choice({
-                p.trigger_rule("tool-call-in-role", start_assistant + to_functions, in_role),
-                p.trigger_rule("tool-call-in-channel", start_assistant + channel + to_functions, in_channel)
-            });
-
-            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + any) + tool_call;
-            }
-
-            return p.zero_or_more(start + any) + (tool_call | (start + final_msg));
-        }
-
-        return p.zero_or_more(start + any) + start + (final_msg | unsolicited);
+        return gpt_oss_parser_builder{ p, inputs, constraints }.build();
     });
 
-    if (include_grammar) {
+    if (constraints != COMMON_CHAT_CONSTRAIN_NONE) {
         // The grammar scans for the triggers itself, so the sampler runs it from the first token
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
+            data.parser.build_grammar(builder, inputs.is_grammar_lazy(constraints));
         });
     }
 

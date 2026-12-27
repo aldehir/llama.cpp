@@ -1169,6 +1169,7 @@ struct peg_test_case {
     std::string                  input;
     common_chat_msg              expect;
     bool                         is_partial            = false;
+    bool                         expect_error          = false;
     bool                         expect_reconstruction = false;
     bool                         expect_grammar        = false;
     bool                         expect_no_grammar     = false;
@@ -1280,6 +1281,42 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
             chunks.emplace_back(tc.input.substr(fed, safe_len - fed));
             fed = safe_len;
         }
+    }
+
+    if (tc.expect_error) {
+        bool stream_threw = false;
+        try {
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                auto is_partial = i + 1 < chunks.size() || tc.is_partial;
+                if (is_partial) {
+                    session.feed(chunks[i]);
+                } else {
+                    session.finish(chunks[i]);
+                }
+            }
+            if (chunks.empty() && !tc.is_partial) {
+                session.finish();
+            }
+        } catch (const std::runtime_error &) {
+            stream_threw = true;
+        }
+        if (!stream_threw) {
+            throw std::runtime_error("Expected parse error during streaming, but parsing succeeded:\n>>> Input: " + tc.input);
+        }
+        assert_msg_equals(tc.expect, session.msg(), true);
+
+        auto blocking = chat.start_session();
+        bool blocking_threw = false;
+        try {
+            blocking.finish(tokenized ? fake_input(input_tokens) : common_chat_input(tc.input));
+        } catch (const std::runtime_error &) {
+            blocking_threw = true;
+        }
+        if (!blocking_threw) {
+            throw std::runtime_error("Expected parse error during blocking finish, but parsing succeeded:\n>>> Input: " + tc.input);
+        }
+        assert_msg_equals(tc.expect, blocking.msg(), true);
+        return;
     }
 
     for (size_t i = 0; i < chunks.size(); ++i) {
@@ -1632,6 +1669,11 @@ class peg_test_builder {
 
     peg_test_builder & is_partial(bool val) {
         tc_.is_partial = val;
+        return *this;
+    }
+
+    peg_test_builder & expect_error(bool val = true) {
+        tc_.expect_error = val;
         return *this;
     }
 
@@ -8702,6 +8744,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Final channel with a constraint type, with and without <|constrain|> (#31520)
         tst.test("<|channel|>final code<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
         tst.test("<|channel|>final <|constrain|>json<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
+        tst.test("<|channel|>final <|constrain|>response_format=markdown<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
+
+        // A recipient after the final channel is not a constraint type: it must not parse as content
+        tst.test("<|channel|>final to=functions.special_function<|message|>{\"arg1\": 1}")
+            .tools({ special_function_tool })
+            .expect_error()
+            .run();
 
         // Basic content only - commentary channel
         tst.test("<|channel|>commentary<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
@@ -8748,6 +8797,15 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .tools({ special_function_tool, special_function_tool_with_optional_param })
             .expect(simple_assist_msg("", "", "special_function_with_opt", "{\"arg1\": 1}"))
+            .run();
+
+        // Bare recipient (omitted functions. namespace) in constrained mode
+        tst.test("<|channel|>commentary to=special_function_with_opt<|message|>{\"arg1\": 1}")
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_grammar()
+            .expect_tool_calls({
+                { "special_function_with_opt", R"({"arg1": 1})", {} },
+            })
             .run();
 
         // Required tool choice constrains from the first token instead of gating on a trigger
@@ -8905,6 +8963,97 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .continue_final_message(COMMON_CHAT_CONTINUATION_REASONING)
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        // tool_grammar=OFF: stays unconstrained even with parallel_tool_calls=false (GPT-OSS stops on <|call|> EOG)
+        tst.test(
+                "<|channel|>analysis<|message|>Plan first.<|end|>"
+                "<|start|>assistant<|channel|>comment<|message|>Calling tool.<|end|>"
+                "<|start|>assistant<|channel|>comment to=functions.special_function <|constrain|>json<|message|>{\"extra\": true, \"arg1\": 1}")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_reasoning("Plan first.")
+            .expect_content("Calling tool.")
+            .expect_tool_calls({
+                { "special_function", R"({"extra": true, "arg1": 1})", {} },
+            })
+            .run();
+
+        tst.test(
+                "<|channel|>analysis<|message|>Plan.<|end|>"
+                "<|start|>assistant to=functions.hallucinated_tool<|channel|>analysis<|message|>{\"x\": 42}")
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_reasoning("Plan.")
+            .expect_tool_calls({
+                { "hallucinated_tool", R"({"x": 42})", {} },
+            })
+            .run();
+
+        // Bare recipient (omitted functions. namespace) parses JSON args, while non-JSON builtins fall back to unsolicited
+        tst.test("<|channel|>commentary to=repo_browser.open_file <|constrain|>json<|message|>{\"path\": \"README.md\"}")
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_tool_calls({
+                { "repo_browser.open_file", R"({"path": "README.md"})", {} },
+            })
+            .run();
+
+        tst.test(
+                "<|channel|>analysis<|message|>Run python.<|end|>"
+                "<|start|>assistant<|channel|>commentary to=python code<|message|>print(1)")
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_reasoning("Run python.")
+            .expect_content("")
+            .run();
+
+        // tool_grammar=OFF with mixed strict + non-strict tools enforces strict schema and keeps loose tool flexible
+        {
+            common_chat_tool strict_fn = special_function_tool;
+            strict_fn.name             = "strict_fn";
+            strict_fn.strict           = true;
+
+            common_chat_tool loose_fn  = special_function_tool;
+            loose_fn.name              = "loose_fn";
+            loose_fn.strict            = false;
+
+            tst.test(
+                    "<|channel|>commentary to=functions.loose_fn <|constrain|>json<|message|>{\"extra\": 99}")
+                .tools({ strict_fn, loose_fn })
+                .parallel_tool_calls(true)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    "<|channel|>commentary to=functions.strict_fn <|constrain|>json<|message|>{\"extra\": 99}",
+                })
+                .expect_tool_calls({
+                    { "loose_fn", R"({"extra": 99})", {} },
+                })
+                .run();
+        }
+
+        // tool_grammar=OFF: leaked control token mid-JSON fails without backtracking, preserving reasoning and partial args
+        tst.test(
+                "<|channel|>analysis<|message|>Plan<|end|>"
+                "<|start|>assistant<|channel|>commentary to=functions.special_function <|constrain|>json<|message|>{\"arg1\": \"abc<|end|>oops")
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_error()
+            .expect_reasoning("Plan")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": "abc)", {} },
+            })
             .run();
     }
 
