@@ -1394,58 +1394,63 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         std::string full_input = gen_prompt + tc.input;
 
         // Find the earliest trigger position to determine the constrained portion
-        auto earliest_trigger_pos = std::string::npos;
-        for (const auto & trigger : sampling.grammar_triggers) {
-            size_t      pos = std::string::npos;
-            std::smatch match;
-            switch (trigger.type) {
-                case COMMON_GRAMMAR_TRIGGER_TYPE_WORD:
-                    {
-                        const auto & word = trigger.value;
-                        pos               = full_input.find(word);
-                        break;
-                    }
-                case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
-                    {
-                        const auto & compiled = std::regex(trigger.value);
-                        if (std::regex_search(full_input, match, compiled)) {
-                            pos = match.position(compiled.mark_count());
+        auto find_earliest_trigger = [&](const std::string & full_str) {
+            auto earliest = std::string::npos;
+            for (const auto & trigger : sampling.grammar_triggers) {
+                size_t      pos = std::string::npos;
+                std::smatch match;
+                switch (trigger.type) {
+                    case COMMON_GRAMMAR_TRIGGER_TYPE_WORD:
+                        {
+                            const auto & word = trigger.value;
+                            pos               = full_str.find(word);
+                            break;
                         }
-                        break;
-                    }
-                case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL:
-                    {
-                        // In production, PATTERN_FULL triggers are checked against
-                        // the text generated so far, growing token by token. Simulate
-                        // by trying every prefix of full_input.
-                        const auto & compiled = std::regex(trigger.value);
-                        for (size_t end = gen_prompt.size(); end <= full_input.size(); ++end) {
-                            std::string prefix = full_input.substr(0, end);
-                            if (std::regex_match(prefix, match, compiled)) {
-                                pos = std::string::npos;
-                                for (size_t gi = 1; gi < match.size(); ++gi) {
-                                    if (match[gi].length() > 0) {
-                                        pos = match.position(gi);
-                                        break;
-                                    }
-                                }
-                                if (pos == std::string::npos) {
-                                    pos = match.position(0);
-                                }
-                                break;
+                    case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
+                        {
+                            const auto & compiled = std::regex(trigger.value);
+                            if (std::regex_search(full_str, match, compiled)) {
+                                pos = match.position(compiled.mark_count());
                             }
+                            break;
                         }
-                        break;
+                    case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL:
+                        {
+                            // In production, PATTERN_FULL triggers are checked against
+                            // the text generated so far, growing token by token. Simulate
+                            // by trying every prefix of full_str.
+                            const auto & compiled = std::regex(trigger.value);
+                            for (size_t end = gen_prompt.size(); end <= full_str.size(); ++end) {
+                                std::string prefix = full_str.substr(0, end);
+                                if (std::regex_match(prefix, match, compiled)) {
+                                    pos = std::string::npos;
+                                    for (size_t gi = 1; gi < match.size(); ++gi) {
+                                        if (match[gi].length() > 0) {
+                                            pos = match.position(gi);
+                                            break;
+                                        }
+                                    }
+                                    if (pos == std::string::npos) {
+                                        pos = match.position(0);
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    default:
+                        throw std::runtime_error("Unknown trigger type");
+                }
+                if (pos != std::string::npos) {
+                    if (earliest == std::string::npos || pos < earliest) {
+                        earliest = pos;
                     }
-                default:
-                    throw std::runtime_error("Unknown trigger type");
-            }
-            if (pos != std::string::npos) {
-                if (earliest_trigger_pos == std::string::npos || pos < earliest_trigger_pos) {
-                    earliest_trigger_pos = pos;
                 }
             }
-        }
+            return earliest;
+        };
+
+        auto earliest_trigger_pos = find_earliest_trigger(full_input);
 
         // If the test expects tool calls and the grammar is lazy, the trigger must fire.
         // Otherwise the grammar would never activate in production and tool calls wouldn't
@@ -1512,11 +1517,21 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         }
 
         for (const auto & rejected : tc.expect_grammar_rejects) {
-            GGML_ASSERT(!sampling.grammar_lazy);
+            std::string rej_full = gen_prompt + rejected;
+            size_t      rej_from = 0;
+            if (sampling.grammar_lazy) {
+                size_t trig = find_earliest_trigger(rej_full);
+                if (trig == std::string::npos) {
+                    throw std::runtime_error(
+                        "Expected lazy grammar trigger to fire for rejected input, but no trigger matched:\n\n"
+                        ">>> Input: " + rejected);
+                }
+                rej_from = std::max(trig, gen_prompt.size());
+            }
             auto rej_tokens = fake_tokenize(specials, gen_prompt);
             auto tail       = fake_tokenize(specials, rejected);
             rej_tokens.insert(rej_tokens.end(), tail.begin(), tail.end());
-            auto result = match_string_detailed(rej_tokens, grammar.get());
+            auto result = match_string_detailed(fake_tokens_from(rej_tokens, rej_from), grammar.get());
             if (result.success) {
                 throw std::runtime_error(
                     "Expected grammar to reject input, but it matched:\n\n"
@@ -5780,6 +5795,80 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
             .run();
+
+        {
+            auto utst = peg_tester("models/templates/GLM-4.7-Flash.jinja", detailed_debug);
+            utst.specials({ "<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>" });
+
+            static common_chat_tool typed_fn{
+                "typed_fn", "Typed params",
+                R"({"type":"object","properties":{"label":{"type":"string"},"count":{"type":"integer"}},"required":["label","count"]})",
+            };
+
+            utst.test(
+                    "Plan</think>"
+                    "Use <tool_call> to call functions.\n"
+                    "<tool_call>typed_fn"
+                    "<arg_key>extra</arg_key><arg_value>true</arg_value>"
+                    "<arg_key>label</arg_key><arg_value>42</arg_value>"
+                    "<arg_key>count</arg_key><arg_value>7</arg_value>"
+                    "</tool_call>"
+                    "<tool_call>hallucinated_fn"
+                    "<arg_key>k</arg_key><arg_value>hello</arg_value>"
+                    "<arg_key>n</arg_key><arg_value>3</arg_value>"
+                    "</tool_call>")
+                .enable_thinking(true)
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .parallel_tool_calls(true)
+                .tools({ typed_fn })
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_no_grammar()
+                .expect_reasoning("Plan")
+                .expect_content("Use <tool_call> to call functions.")
+                .expect_tool_calls({
+                    { "typed_fn", R"({"extra": true, "label": "42", "count": 7})", {} },
+                    { "hallucinated_fn", R"({"k": "hello", "n": 3})", {} },
+                })
+                .run();
+
+            {
+                common_chat_tool strict_fn = special_function_tool;
+                strict_fn.name             = "strict_fn";
+                strict_fn.strict           = true;
+
+                common_chat_tool loose_fn  = special_function_tool;
+                loose_fn.name              = "loose_fn";
+                loose_fn.strict            = false;
+
+                utst.test("<tool_call>loose_fn<arg_key>extra</arg_key><arg_value>99</arg_value></tool_call>")
+                    .enable_thinking(false)
+                    .parallel_tool_calls(true)
+                    .tools({ strict_fn, loose_fn })
+                    .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                    .expect_grammar()
+                    .expect_grammar_rejects({
+                        "<tool_call>strict_fn<arg_key>extra</arg_key><arg_value>99</arg_value></tool_call>",
+                    })
+                    .expect_tool_calls({
+                        { "loose_fn", R"({"extra": 99})", {} },
+                    })
+                    .run();
+            }
+
+            utst.test("Plan</think><tool_call>typed_fn<arg_key>label</arg_key><arg_value>abc</arg_value>garbage")
+                .enable_thinking(true)
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .parallel_tool_calls(true)
+                .tools({ typed_fn })
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_no_grammar()
+                .expect_error()
+                .expect_reasoning("Plan")
+                .expect_tool_calls({
+                    { "typed_fn", R"({"label": "abc")", {} },
+                })
+                .run();
+        }
     }
 
     // Spark2.5 uses tagged arguments with forced-open thinking.
@@ -7257,6 +7346,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Hello, world!\nWhat's up?")
             .run();
+
+        tst.test("<|tools_prefix|>[{\"hallucinated_fn\": {\"extra\": 1}}]<|tools_suffix|>")
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_tool_calls({
+                { "hallucinated_fn", R"({"extra": 1})", {} },
+            })
+            .run();
     }
 
     // Apertus v1.5 tests - reasoning and FUNC_NAME_AS_KEY tool calls
@@ -8043,6 +8142,81 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Qwen3
+    {
+        auto tst = peg_tester("models/templates/Qwen-Qwen3-0.6B.jinja", detailed_debug);
+        tst.specials({ "<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>" });
+
+        tst.test(
+                "<think>\nPlan.\n</think>\n\nUse <tool_call> to invoke tools.\n"
+                "<tool_call>\n{\"arguments\": {\"extra\": true, \"arg1\": 1}, \"name\": \"special_function\"}\n</tool_call>\n"
+                "<tool_call>\n{\"name\": \"hallucinated_tool\", \"arguments\": {\"x\": 42}}\n</tool_call>\n"
+                "<tool_call>\n{\"name\": \"str_args\", \"arguments\": \"{\\\"text\\\": \\\"a\\\\nb\\u00e9\\\"}\"}\n</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_reasoning("Plan.")
+            .expect_content("Use <tool_call> to invoke tools.")
+            .expect_tool_calls({
+                { "special_function", R"({"extra": true, "arg1": 1})", {} },
+                { "hallucinated_tool", R"({"x": 42})", {} },
+                { "str_args", "{\"text\": \"a\\nb\xc3\xa9\"}", {} },
+            })
+            .run();
+
+        tst.test("<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"extra\": 9}}\n</tool_call>")
+            .parallel_tool_calls(false)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                "<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n</tool_call>\n"
+                "<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 2}}\n</tool_call>",
+            })
+            .expect_tool_calls({
+                { "special_function", R"({"extra": 9})", {} },
+            })
+            .run();
+
+        {
+            common_chat_tool strict_fn = special_function_tool;
+            strict_fn.name             = "strict_fn";
+            strict_fn.strict           = true;
+
+            common_chat_tool loose_fn  = special_function_tool;
+            loose_fn.name              = "loose_fn";
+            loose_fn.strict            = false;
+
+            tst.test("<tool_call>\n{\"name\": \"loose_fn\", \"arguments\": {\"extra\": 99}}\n</tool_call>")
+                .parallel_tool_calls(true)
+                .tools({ strict_fn, loose_fn })
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    "<tool_call>\n{\"name\": \"strict_fn\", \"arguments\": {\"extra\": 99}}\n</tool_call>",
+                })
+                .expect_tool_calls({
+                    { "loose_fn", R"({"extra": 99})", {} },
+                })
+                .run();
+        }
+
+        tst.test("<think>\nPlan\n</think>\n\n<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": \"abc</tool_call>oops")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_error()
+            .expect_reasoning("Plan")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": "abc)", {} },
+            })
+            .run();
+    }
+
     // Reka Edge
     {
         auto tst = peg_tester("models/templates/Reka-Edge.jinja", detailed_debug);
@@ -8233,6 +8407,64 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Hello, world!\nWhat's up?")
             .run();
+
+        {
+            auto utst = peg_tester("models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja", detailed_debug);
+            utst.specials({ "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]" });
+
+            utst.test(
+                    "Use [TOOL_CALLS] to invoke tools.\n"
+                    "[TOOL_CALLS]special_function[CALL_ID]000000001[ARGS]{\"extra\": true, \"arg1\": 1}"
+                    "[TOOL_CALLS]ping[ARGS]"
+                    "[TOOL_CALLS]hallucinated_fn[ARGS]{\"x\": 2}"
+                    "[TOOL_CALLS]ping_end[ARGS]")
+                .parallel_tool_calls(true)
+                .tools({ special_function_tool })
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_no_grammar()
+                .expect_content("Use [TOOL_CALLS] to invoke tools.")
+                .expect_tool_calls({
+                    { "special_function", R"({"extra": true, "arg1": 1})", "000000001" },
+                    { "ping", "{}", {} },
+                    { "hallucinated_fn", R"({"x": 2})", {} },
+                    { "ping_end", "{}", {} },
+                })
+                .run();
+
+            {
+                common_chat_tool strict_fn = special_function_tool;
+                strict_fn.name             = "strict_fn";
+                strict_fn.strict           = true;
+
+                common_chat_tool loose_fn  = special_function_tool;
+                loose_fn.name              = "loose_fn";
+                loose_fn.strict            = false;
+
+                utst.test("[TOOL_CALLS]loose_fn[ARGS]{\"extra\": 99}")
+                    .parallel_tool_calls(true)
+                    .tools({ strict_fn, loose_fn })
+                    .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                    .expect_grammar()
+                    .expect_grammar_rejects({
+                        "[TOOL_CALLS]strict_fn[ARGS]{\"extra\": 99}",
+                    })
+                    .expect_tool_calls({
+                        { "loose_fn", R"({"extra": 99})", {} },
+                    })
+                    .run();
+            }
+
+            utst.test("[TOOL_CALLS]special_function[ARGS]{\"arg1\": \"abc[TOOL_CALLS]oops")
+                .parallel_tool_calls(true)
+                .tools({ special_function_tool })
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_no_grammar()
+                .expect_error()
+                .expect_tool_calls({
+                    { "special_function", R"({"arg1": "abc)", {} },
+                })
+                .run();
+        }
     }
     // Devstral
     {
@@ -8294,6 +8526,34 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .expect(message_assist_call)
             .expect_grammar()
+            .run();
+
+        tst.test("{\"name\": \"hallucinated_fn\", \"parameters\": {\"extra\": 42}}")
+            .parallel_tool_calls(false)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_tool_calls({
+                { "hallucinated_fn", R"({"extra": 42})", {} },
+            })
+            .run();
+
+        tst.test("{\"name\": \"hallucinated_fn\", \"parameters\": \"{\\\"extra\\\": 42}\"}")
+            .parallel_tool_calls(false)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_tool_calls({
+                { "hallucinated_fn", R"({"extra": 42})", {} },
+            })
+            .run();
+
+        tst.test("Here is a sample user: {\"name\": \"Alice\", \"parameters\": \"none\"}.")
+            .parallel_tool_calls(false)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_content("Here is a sample user: {\"name\": \"Alice\", \"parameters\": \"none\"}.")
             .run();
 
         // Continuation tests
