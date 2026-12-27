@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "mmq-q4k-sm80.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -213,6 +214,12 @@ void ggml_cuda_mul_mat_q(
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+
+    // Fast SM80 W4A8 INT8 Tensor Core GEMM for Q4_K (large batch M >= 64)
+    if (ggml_cuda_q4k_sm80::can_use_q4k_sm80(src0, src1, ids, dst, cc, smpbo)) {
+        ggml_cuda_q4k_sm80::launch_q4k_sm80(ctx, src0, src1, dst, fusion, stream);
+        return;
+    }
 
     const size_t ts_src0 = ggml_type_size(src0->type);
     const size_t ts_src1 = ggml_type_size(src1->type);
@@ -477,7 +484,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             case GGML_TYPE_Q1_0:
                 return ne11 < 512;
             case GGML_TYPE_Q4_K:
-                return ne11 < 208;
+                return true;
             case GGML_TYPE_Q2_0:
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
