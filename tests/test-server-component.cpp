@@ -1051,6 +1051,102 @@ static void test_server_response_terminate(testing & t) {
     t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
 }
 
+static void test_server_response_channels(testing & t) {
+    auto make_res = [](int id, int seq) -> server_task_result_ptr {
+        auto res = std::make_unique<server_task_result_router>();
+        res->id = id;
+        res->data = json{{"seq", seq}};
+        return res;
+    };
+    auto is_unavailable = [](const server_task_result_ptr & res) {
+        const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
+        return err != nullptr && err->err_type == ERROR_TYPE_UNAVAILABLE;
+    };
+
+    t.test("concurrent readers and broadcast", [&](testing & t) {
+        server_response resp;
+        resp.add_waiting_task_id(1);
+        resp.add_waiting_task_id(2);
+        resp.add_waiting_task_ids({3, 4});
+
+        std::vector<int> r1, r2;
+        std::vector<std::pair<int, int>> r34;
+
+        std::thread t1([&]() {
+            for (int i = 0; i < 3; ++i) {
+                auto r = resp.recv(1);
+                r1.push_back(r->to_json().at("seq").get<int>());
+            }
+        });
+        std::thread t2([&]() {
+            for (int i = 0; i < 3; ++i) {
+                auto r = resp.recv(2);
+                r2.push_back(r->to_json().at("seq").get<int>());
+            }
+        });
+        std::thread t34([&]() {
+            for (int i = 0; i < 4; ++i) {
+                auto r = resp.recv({3, 4});
+                r34.emplace_back(r->id, r->to_json().at("seq").get<int>());
+            }
+        });
+
+        resp.send(make_res(1, 10));
+        resp.send(make_res(2, 20));
+        resp.send(make_res(3, 30));
+        resp.send(make_res(1, 11));
+        resp.send(make_res(4, 40));
+        resp.send(make_res(2, 21));
+        resp.broadcast(make_res(-1, 99));
+
+        t1.join();
+        t2.join();
+        t34.join();
+
+        t.assert_true("reader 1 FIFO + broadcast", r1 == std::vector<int>{10, 11, 99});
+        t.assert_true("reader 2 FIFO + broadcast", r2 == std::vector<int>{20, 21, 99});
+        t.assert_equal("multi-task reader count", (int) r34.size(), 4);
+        int n_bcast = 0;
+        for (const auto & [id, seq] : r34) {
+            t.assert_true("multi-task id in {3,4}", id == 3 || id == 4);
+            if (seq == 99) {
+                n_bcast++;
+            }
+        }
+        t.assert_equal("broadcast delivered to both shared tasks", n_bcast, 2);
+
+        resp.remove_waiting_task_id(1);
+        resp.remove_waiting_task_id(2);
+        resp.remove_waiting_task_ids({3, 4});
+    });
+
+    t.test("subset wait, remove cleanup, and pending drain on terminate", [&](testing & t) {
+        server_response resp;
+        resp.add_waiting_task_ids({10, 11});
+        resp.send(make_res(10, 1));
+
+        // waiting for {11} while 10 is already queued must not busy-spin and must wake when 11 arrives
+        int got_id = -1;
+        std::thread waiter([&]() {
+            auto r = resp.recv({11});
+            got_id = r->id;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        resp.send(make_res(11, 2));
+        waiter.join();
+        t.assert_equal("subset waiter received task 11", got_id, 11);
+
+        // remove task 10 drops its queued result without disturbing task 11
+        resp.remove_waiting_task_id(10);
+        resp.send(make_res(11, 3));
+        resp.terminate();
+
+        auto pending = resp.recv({11});
+        t.assert_equal("pending drained before terminate", pending->to_json().at("seq").get<int>(), 3);
+        t.assert_true("after drain returns unavailable", is_unavailable(resp.recv({11})));
+    });
+}
+
 static void test_server_queue_deferred_order(testing & t) {
     server_queue queue;
 
@@ -1902,6 +1998,7 @@ int main(int argc, char ** argv) {
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("server_response_channels",        test_server_response_channels);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
