@@ -1539,6 +1539,87 @@ struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
     );
 }
 
+int32_t llama_sampler_backend_leading_top_k(const llama_sampler * sampler) {
+    if (sampler == nullptr) {
+        return 0;
+    }
+
+    if (sampler->iface == &llama_sampler_chain_i) {
+        const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+        if (!chain->is_init) {
+            return 0;
+        }
+        for (const auto & entry : chain->samplers) {
+            if (!entry.is_backend) {
+                return 0;
+            }
+            if (entry.ptr->iface == &llama_sampler_empty_i) {
+                continue;
+            }
+            if (entry.ptr->iface == &llama_sampler_top_k_i) {
+                const auto * sctx = (const llama_sampler_top_k *) entry.ptr->ctx;
+                return sctx->k;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    if (sampler->iface == &llama_sampler_top_k_i) {
+        const auto * sctx = (const llama_sampler_top_k *) sampler->ctx;
+        return sctx->k;
+    }
+
+    return 0;
+}
+
+void llama_sampler_backend_apply_prefiltered(
+        llama_sampler      * sampler,
+        ggml_context       * ctx,
+        ggml_cgraph        * gf,
+        llama_sampler_data * data,
+        int32_t              prefiltered_k) {
+    GGML_ASSERT(sampler != nullptr);
+
+    if (sampler->iface == &llama_sampler_chain_i) {
+        auto * chain = (llama_sampler_chain *) sampler->ctx;
+        GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
+
+        bool past_leading_top_k = false;
+        for (auto & entry : chain->samplers) {
+            if (!entry.is_backend) {
+                break;
+            }
+            if (!past_leading_top_k && entry.ptr->iface == &llama_sampler_empty_i) {
+                continue;
+            }
+            if (!past_leading_top_k && entry.ptr->iface == &llama_sampler_top_k_i) {
+                const auto * sctx = (const llama_sampler_top_k *) entry.ptr->ctx;
+                past_leading_top_k = true;
+                if (sctx->k == prefiltered_k) {
+                    continue;
+                }
+            } else {
+                past_leading_top_k = true;
+            }
+            if (entry.ptr->iface->backend_apply) {
+                entry.ptr->iface->backend_apply(entry.ptr, ctx, gf, data);
+            }
+        }
+        return;
+    }
+
+    if (sampler->iface == &llama_sampler_top_k_i) {
+        const auto * sctx = (const llama_sampler_top_k *) sampler->ctx;
+        if (sctx->k == prefiltered_k) {
+            return;
+        }
+    }
+
+    assert(sampler->iface->backend_apply);
+    sampler->iface->backend_apply(sampler, ctx, gf, data);
+}
+
 // top-p
 
 struct llama_sampler_top_p : public llama_sampler_backend {
@@ -2329,6 +2410,129 @@ struct llama_sampler * llama_sampler_init_temp_ext(float temp, float delta, floa
     );
 
     return res;
+}
+
+static bool llama_sampler_extract_batched_plan(
+        const llama_sampler * sampler,
+        llama_sampler_batched_plan & out) {
+    out.ops.clear();
+    out.has_dist    = false;
+    out.has_sampled = false;
+
+    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+    if (!chain->is_init) {
+        return false;
+    }
+
+    for (const auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+        const llama_sampler * s = entry.ptr;
+        if (s->iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        if (out.has_sampled) {
+            // Unexpected non-empty backend sampler after dist/greedy
+            return false;
+        }
+        if (s->iface == &llama_sampler_top_k_i) {
+            const auto * sctx = (const llama_sampler_top_k *) s->ctx;
+            if (sctx->k <= 0) {
+                return false;
+            }
+            out.ops.push_back({ llama_sampler_batched_op::TOP_K, sctx->k, 0.0f, 1.0f });
+        } else if (s->iface == &llama_sampler_top_p_i) {
+            const auto * sctx = (const llama_sampler_top_p *) s->ctx;
+            if (sctx->p <= 0.0f || sctx->p >= 1.0f || sctx->min_keep > 1) {
+                return false;
+            }
+            out.ops.push_back({ llama_sampler_batched_op::TOP_P, 0, sctx->p, 1.0f });
+        } else if (s->iface == &llama_sampler_min_p_i) {
+            const auto * sctx = (const llama_sampler_min_p *) s->ctx;
+            if (sctx->p <= 0.0f || sctx->p >= 1.0f || sctx->min_keep > 1) {
+                return false;
+            }
+            out.ops.push_back({ llama_sampler_batched_op::MIN_P, 0, sctx->p, 1.0f });
+        } else if (s->iface == &llama_sampler_temp_i) {
+            const auto * sctx = (const llama_sampler_temp *) s->ctx;
+            if (sctx->temp <= 0.0f) {
+                return false;
+            }
+            out.ops.push_back({ llama_sampler_batched_op::TEMP, 0, 0.0f, sctx->temp });
+        } else if (s->iface == &llama_sampler_temp_ext_i) {
+            const auto * sctx = (const llama_sampler_temp_ext *) s->ctx;
+            if (sctx->delta > 0.0f || sctx->temp <= 0.0f) {
+                return false;
+            }
+            out.ops.push_back({ llama_sampler_batched_op::TEMP, 0, 0.0f, sctx->temp });
+        } else if (s->iface == &llama_sampler_dist_i) {
+            out.ops.push_back({ llama_sampler_batched_op::DIST, 0, 0.0f, 1.0f });
+            out.has_dist    = true;
+            out.has_sampled = true;
+        } else if (s->iface == &llama_sampler_greedy_i) {
+            out.ops.push_back({ llama_sampler_batched_op::GREEDY, 0, 0.0f, 1.0f });
+            out.has_sampled = true;
+        } else {
+            return false;
+        }
+    }
+
+    return out.has_sampled;
+}
+
+bool llama_samplers_get_batched_plan(
+        const std::map<llama_seq_id, llama_sampler *> & samplers,
+        llama_sampler_batched_plan & out) {
+    if (samplers.empty()) {
+        return false;
+    }
+
+    bool first = true;
+    llama_sampler_batched_plan cur;
+    for (const auto & [seq_id, sampler] : samplers) {
+        if (!llama_sampler_extract_batched_plan(sampler, first ? out : cur)) {
+            return false;
+        }
+        if (!first && cur != out) {
+            return false;
+        }
+        first = false;
+    }
+
+    return out.has_sampled;
+}
+
+float llama_sampler_backend_dist_draw(llama_sampler * sampler) {
+    GGML_ASSERT(sampler != nullptr);
+
+    if (sampler->iface == &llama_sampler_chain_i) {
+        auto * chain = (llama_sampler_chain *) sampler->ctx;
+        for (auto & entry : chain->samplers) {
+            if (!entry.is_backend) {
+                break;
+            }
+            if (entry.ptr->iface == &llama_sampler_dist_i) {
+                return llama_sampler_backend_dist_draw(entry.ptr);
+            }
+        }
+        GGML_ABORT("llama_sampler_backend_dist_draw: dist sampler not found in chain");
+    }
+
+    GGML_ASSERT(sampler->iface == &llama_sampler_dist_i);
+    auto * sctx = (llama_sampler_dist *) sampler->ctx;
+
+    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+    auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
+    const float rnd = dist(rng);
+    if (sctx->backend_transactional) {
+        ++sctx->n_backend_draws_generated;
+    }
+    return rnd;
 }
 
 // xtc

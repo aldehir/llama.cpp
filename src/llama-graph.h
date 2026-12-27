@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 #include "llama-ext.h"
+#include "llama-sampler.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -871,6 +872,25 @@ public:
     std::map<llama_seq_id, llama_sampler *> samplers;
 };
 
+class llm_graph_input_sampling_batched : public llm_graph_input_i {
+public:
+    llm_graph_input_sampling_batched(
+            std::map<llama_seq_id, llama_sampler *> samplers,
+            llama_sampler_batched_plan              plan,
+            ggml_tensor                           * inp_uniform) :
+        samplers(std::move(samplers)),
+        plan(std::move(plan)),
+        inp_uniform(inp_uniform) { }
+    virtual ~llm_graph_input_sampling_batched() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    std::map<llama_seq_id, llama_sampler *> samplers;
+    llama_sampler_batched_plan              plan;
+    ggml_tensor                           * inp_uniform = nullptr;
+};
+
 //
 // llm_graph_result
 //
@@ -980,20 +1000,29 @@ struct llm_graph_params {
             return false;
         }
 
-        if (!samplers_equal(samplers, other.samplers)) {
-            return false;
-        }
+        llama_sampler_batched_plan plan_lhs;
+        llama_sampler_batched_plan plan_rhs;
+        const bool batched_same =
+            llama_samplers_get_batched_plan(samplers, plan_lhs) &&
+            llama_samplers_get_batched_plan(other.samplers, plan_rhs) &&
+            plan_lhs == plan_rhs;
 
-        if (samplers.size() > 0) {
-            if (!ubatch.data || !other.ubatch.data) {
+        if (!batched_same) {
+            if (!samplers_equal(samplers, other.samplers)) {
                 return false;
             }
 
-            // check that the outputs are the same for all samplers
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+            if (samplers.size() > 0) {
+                if (!ubatch.data || !other.ubatch.data) {
                     return false;
+                }
+
+                // check that the outputs are the same for all samplers
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    if (ubatch.output[i]    != other.ubatch.output[i] ||
+                        ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+                        return false;
+                    }
                 }
             }
         }
@@ -1090,6 +1119,7 @@ public:
 
     ggml_tensor * t_topk_logits = nullptr; // [K, n_outputs] F32
     ggml_tensor * t_topk_ids    = nullptr; // [K, n_outputs] I32
+    ggml_tensor * t_sampled_2d  = nullptr; // [1, n_outputs] I32 (batched backend sampling)
 
     std::vector<ggml_tensor *> t_sampling_all;
 

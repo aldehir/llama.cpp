@@ -1605,6 +1605,40 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
     return true;
 }
 
+void llm_graph_input_sampling_batched::set_input(const llama_ubatch * ubatch) {
+    if (inp_uniform == nullptr) {
+        return;
+    }
+
+    const int64_t n_rows = inp_uniform->ne[1];
+    std::vector<float> buf(n_rows, 0.0f);
+
+    int64_t row = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens && row < n_rows; ++i) {
+        if (!ubatch->output[i]) {
+            continue;
+        }
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        auto it = samplers.find(seq_id);
+        if (it != samplers.end()) {
+            buf[row] = llama_sampler_backend_dist_draw(it->second);
+        }
+        ++row;
+    }
+
+    ggml_backend_tensor_set(inp_uniform, buf.data(), 0, buf.size() * sizeof(float));
+}
+
+bool llm_graph_input_sampling_batched::can_reuse(const llm_graph_params & params) {
+    llama_sampler_batched_plan new_plan;
+    if (!llama_samplers_get_batched_plan(params.samplers, new_plan) || new_plan != plan) {
+        return false;
+    }
+
+    samplers = params.samplers;
+    return true;
+}
+
 //
 // llm_graph_result
 //
@@ -1642,6 +1676,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_topk_logits = nullptr;
     t_topk_ids    = nullptr;
+    t_sampled_2d  = nullptr;
     t_sampling_all.clear();
     t_moe_ids.clear();
 
@@ -5006,6 +5041,127 @@ void llm_graph_context::build_sampling() const {
         return;
     }
 
+    // Fast path: when all active backend samplers share a homogeneous 2D-batchable plan
+    // (top_k / top_p / min_p / temp -> dist / greedy), run a single batched 2D sampling graph
+    // across all output rows instead of unrolling N_seq * n_outputs_max_per_seq 1D subgraphs.
+    llama_sampler_batched_plan batched_plan;
+    if (llama_samplers_get_batched_plan(samplers, batched_plan)) {
+        GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+
+        const int64_t n_rows = res->t_logits->ne[1];
+        if (n_rows <= 0) {
+            auto inp_batched = std::make_unique<llm_graph_input_sampling_batched>(samplers, batched_plan, nullptr);
+            res->add_input(std::move(inp_batched));
+            return;
+        }
+
+        ggml_tensor * cur         = res->t_logits; // [n_vocab, n_rows] F32
+        ggml_tensor * cands       = nullptr;       // [K, n_rows] I32
+        ggml_tensor * sampled     = nullptr;       // [1, n_rows] I32
+        ggml_tensor * inp_uniform = nullptr;       // [1, n_rows] F32
+
+        for (const auto & op : batched_plan.ops) {
+            switch (op.kind) {
+                case llama_sampler_batched_op::TOP_K: {
+                    if (op.k < cur->ne[0]) {
+                        ggml_tensor * topk_ids = ggml_top_k(ctx0, cur, op.k);
+                        ggml_set_name(topk_ids, "batched_top_k");
+
+                        ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], n_rows);
+                        cur = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_3d, topk_ids), op.k, n_rows);
+                        ggml_set_name(cur, "batched_top_k_logits");
+
+                        if (cands != nullptr) {
+                            ggml_tensor * cands_3d = ggml_reshape_3d(ctx0, cands, 1, cands->ne[0], n_rows);
+                            cands = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cands_3d, topk_ids), op.k, n_rows);
+                            ggml_set_name(cands, "batched_top_k_cands");
+                        } else {
+                            cands = topk_ids;
+                        }
+                    }
+                } break;
+                case llama_sampler_batched_op::TOP_P: {
+                    const int64_t k = cur->ne[0];
+                    ggml_tensor * sorted_idx = ggml_argsort(ctx0, cur, GGML_SORT_ORDER_DESC);
+                    ggml_set_name(sorted_idx, "batched_top_p_sorted_idx");
+
+                    ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur, 1, k, n_rows);
+                    ggml_tensor * sorted_logits = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_3d, sorted_idx), k, n_rows);
+                    ggml_set_name(sorted_logits, "batched_top_p_sorted_logits");
+
+                    if (cands != nullptr) {
+                        ggml_tensor * cands_3d = ggml_reshape_3d(ctx0, cands, 1, k, n_rows);
+                        cands = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cands_3d, sorted_idx), k, n_rows);
+                    } else {
+                        cands = sorted_idx;
+                    }
+                    ggml_set_name(cands, "batched_top_p_cands");
+
+                    ggml_tensor * softmax  = ggml_soft_max(ctx0, sorted_logits);
+                    ggml_tensor * cdf      = ggml_cumsum(ctx0, softmax);
+                    // exclusive prefix sum: keep token i iff sum_{j<i} p_j < p (always keeps i=0)
+                    ggml_tensor * cdf_excl = ggml_sub(ctx0, cdf, softmax);
+                    ggml_tensor * mask     = ggml_step(ctx0, ggml_scale_bias(ctx0, cdf_excl, -1.0f, op.p));
+                    ggml_tensor * bias     = ggml_log(ctx0, mask);
+                    cur = ggml_add(ctx0, sorted_logits, bias);
+                    ggml_set_name(cur, "batched_top_p_logits");
+                } break;
+                case llama_sampler_batched_op::MIN_P: {
+                    const int64_t k = cur->ne[0];
+                    ggml_tensor * max_idx   = ggml_reshape_2d(ctx0, ggml_argmax(ctx0, cur), 1, n_rows);
+                    ggml_tensor * cur_3d    = ggml_reshape_3d(ctx0, cur, 1, k, n_rows);
+                    ggml_tensor * max_logit = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_3d, max_idx), 1, n_rows);
+                    ggml_tensor * threshold = ggml_scale_bias(ctx0, max_logit, 1.0f, logf(op.p));
+                    ggml_tensor * mask      = ggml_step(ctx0, ggml_sub(ctx0, cur, threshold));
+                    ggml_tensor * bias      = ggml_log(ctx0, mask);
+                    cur = ggml_add(ctx0, cur, bias);
+                    ggml_set_name(cur, "batched_min_p_logits");
+                } break;
+                case llama_sampler_batched_op::TEMP: {
+                    cur = ggml_scale(ctx0, cur, 1.0f / op.t);
+                    ggml_set_name(cur, "batched_temp_logits");
+                } break;
+                case llama_sampler_batched_op::GREEDY: {
+                    ggml_tensor * idx = ggml_reshape_2d(ctx0, ggml_argmax(ctx0, cur), 1, n_rows);
+                    if (cands != nullptr) {
+                        ggml_tensor * cands_3d = ggml_reshape_3d(ctx0, cands, 1, cands->ne[0], n_rows);
+                        sampled = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cands_3d, idx), 1, n_rows);
+                    } else {
+                        sampled = idx;
+                    }
+                    ggml_set_name(sampled, "batched_greedy_sampled");
+                } break;
+                case llama_sampler_batched_op::DIST: {
+                    const int64_t k = cur->ne[0];
+                    inp_uniform = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_rows);
+                    ggml_set_name(inp_uniform, "batched_uniform");
+                    ggml_set_input(inp_uniform);
+
+                    ggml_tensor * probs  = ggml_soft_max(ctx0, cur);
+                    ggml_tensor * cumsum = ggml_cumsum(ctx0, probs);
+                    ggml_tensor * mask   = ggml_step(ctx0, ggml_sub(ctx0, cumsum, inp_uniform));
+                    ggml_tensor * idxf   = ggml_clamp(ctx0, ggml_sum_rows(ctx0, mask), 1.0f, (float) k);
+                    ggml_tensor * idx    = ggml_cast(ctx0, ggml_scale_bias(ctx0, idxf, -1.0f, (float) k), GGML_TYPE_I32);
+                    if (cands != nullptr) {
+                        ggml_tensor * cands_3d = ggml_reshape_3d(ctx0, cands, 1, k, n_rows);
+                        sampled = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cands_3d, idx), 1, n_rows);
+                    } else {
+                        sampled = idx;
+                    }
+                    ggml_set_name(sampled, "batched_dist_sampled");
+                } break;
+            }
+        }
+
+        GGML_ASSERT(sampled != nullptr);
+        res->t_sampled_2d = sampled;
+        ggml_build_forward_expand(gf, sampled);
+
+        auto inp_batched = std::make_unique<llm_graph_input_sampling_batched>(samplers, batched_plan, inp_uniform);
+        res->add_input(std::move(inp_batched));
+        return;
+    }
+
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
@@ -5037,6 +5193,29 @@ void llm_graph_context::build_sampling() const {
         }
     }
 
+    int32_t batched_top_k   = 0;
+    size_t  n_leading_top_k = 0;
+    for (const auto & [seq_id, sampler] : samplers) {
+        const int32_t k = llama_sampler_backend_leading_top_k(sampler);
+        if (k > 0) {
+            batched_top_k = std::max(batched_top_k, k);
+            ++n_leading_top_k;
+        }
+    }
+
+    ggml_tensor * topk_ids  = nullptr;
+    ggml_tensor * topk_vals = nullptr;
+    if (batched_top_k > 0 && batched_top_k < logits_t->ne[0] &&
+        n_leading_top_k * cparams.n_outputs_max_per_seq > 1) {
+        const int64_t n_logits_rows = logits_t->ne[1];
+        topk_ids = ggml_top_k(ctx0, logits_t, batched_top_k);
+        ggml_set_name(topk_ids, "sampling_batched_topk_ids");
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_t, 1, logits_t->ne[0], n_logits_rows);
+        topk_vals = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, logits_rows, topk_ids), batched_top_k, n_logits_rows);
+        ggml_set_name(topk_vals, "sampling_batched_topk_logits");
+    }
+
     static const std::vector<uint32_t> no_rows;
 
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
@@ -5044,24 +5223,39 @@ void llm_graph_context::build_sampling() const {
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
+        const bool use_batched_top_k = topk_vals != nullptr && llama_sampler_backend_leading_top_k(sampler) > 0;
 
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;
 
-            ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
-            ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
-
             struct llama_sampler_data data = {
-                /*.logits       =*/ logits_seq,
+                /*.logits       =*/ nullptr,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
                 /*.candidates   =*/ nullptr,
             };
 
-            assert(sampler->iface->backend_apply);
-            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            if (use_batched_top_k) {
+                ggml_tensor * logits_seq = ggml_view_1d(ctx0, topk_vals, batched_top_k, row * topk_vals->nb[1]);
+                ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
+                ggml_tensor * cands_seq = ggml_view_1d(ctx0, topk_ids, batched_top_k, row * topk_ids->nb[1]);
+                ggml_format_name(cands_seq, "cands_seq_%d_%u", seq_id, i);
+
+                data.logits     = logits_seq;
+                data.candidates = cands_seq;
+
+                llama_sampler_backend_apply_prefiltered(sampler, ctx0, gf, &data, batched_top_k);
+            } else {
+                ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
+                ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
+
+                data.logits = logits_seq;
+
+                assert(sampler->iface->backend_apply);
+                sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            }
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }

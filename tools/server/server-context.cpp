@@ -2340,8 +2340,8 @@ private:
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
 
-            // TODO: getting pre sampling logits is not yet supported with backend sampling
-            use_backend_sampling &= !need_pre_sample_logits;
+            // TODO: getting sampling logits/probs is not yet supported with batched backend sampling
+            use_backend_sampling &= task.params.sampling.n_probs == 0;
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;

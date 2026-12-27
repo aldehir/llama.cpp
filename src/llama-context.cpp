@@ -2083,6 +2083,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
+    llama_sampler_batched_plan old_plan;
+    const bool old_batched = llama_samplers_get_batched_plan(sampling.samplers, old_plan);
+
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;
         if (!warned) {
@@ -2109,7 +2112,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        llama_sampler_batched_plan new_plan;
+        const bool new_batched = llama_samplers_get_batched_plan(sampling.samplers, new_plan);
+        if (!(old_batched && new_batched && old_plan == new_plan)) {
+            sched_need_reserve = true;
+        }
 
         return true;
     }
@@ -2128,7 +2135,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     sampling.samplers.erase(seq_id);
 
-    sched_need_reserve = true;
+    llama_sampler_batched_plan new_plan;
+    const bool new_batched = llama_samplers_get_batched_plan(sampling.samplers, new_plan);
+    if (!(old_batched && new_batched && old_plan == new_plan)) {
+        sched_need_reserve = true;
+    }
 
     return true;
 }
@@ -2995,13 +3006,55 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         if (has_samplers) {
-            const auto stride = n_vocab;
+            if (res->t_sampled_2d != nullptr) {
+                if (n_outputs > 0) {
+                    ggml_backend_t backend_sampled = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_sampled_2d);
+                    GGML_ASSERT(backend_sampled != nullptr);
+                    ggml_backend_tensor_get_async(backend_sampled, res->t_sampled_2d,
+                            sampling.sampled.data + n_outputs_prev, 0, n_outputs * sizeof(llama_token));
+                    for (int64_t i = 0; i < n_outputs; ++i) {
+                        sampling.logits_count[n_outputs_prev + i]     = 0;
+                        sampling.probs_count[n_outputs_prev + i]      = 0;
+                        sampling.candidates_count[n_outputs_prev + i] = 0;
+                    }
+                    // Clear any output row whose seq_id has no backend sampler attached
+                    if (ubatch.output && ubatch.seq_id) {
+                        int64_t row = 0;
+                        bool any_unsampled = false;
+                        for (uint32_t i = 0; i < ubatch.n_tokens && row < n_outputs; ++i) {
+                            if (!ubatch.output[i]) {
+                                continue;
+                            }
+                            if (sampling.samplers.find(ubatch.seq_id[i][0]) == sampling.samplers.end()) {
+                                any_unsampled = true;
+                                break;
+                            }
+                            ++row;
+                        }
+                        if (any_unsampled) {
+                            synchronize();
+                            row = 0;
+                            for (uint32_t i = 0; i < ubatch.n_tokens && row < n_outputs; ++i) {
+                                if (!ubatch.output[i]) {
+                                    continue;
+                                }
+                                if (sampling.samplers.find(ubatch.seq_id[i][0]) == sampling.samplers.end()) {
+                                    sampling.sampled.data[n_outputs_prev + row] = LLAMA_TOKEN_NULL;
+                                }
+                                ++row;
+                            }
+                        }
+                    }
+                }
+            } else {
+                const auto stride = n_vocab;
 
-            // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+                // async copy the sampling data from the backend to the host
+                copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+                copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -3136,7 +3189,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
-    if (has_sampling) {
+    llama_sampler_batched_plan batched_plan_reserve;
+    const bool has_batched_sampling = has_sampling && llama_samplers_get_batched_plan(sampling.samplers, batched_plan_reserve);
+    if (has_batched_sampling) {
+        backend_token_count = n_outputs_max;                    // sampled only
+    } else if (has_sampling) {
         backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
@@ -3214,17 +3271,26 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     if (has_sampling) {
-        sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
-        offset += sampling.logits.size * sizeof(float);
+        if (has_batched_sampling) {
+            sampling.logits     = {nullptr, 0};
+            sampling.probs      = {nullptr, 0};
+            sampling.candidates = {nullptr, 0};
 
-        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
-        offset += sampling.probs.size * sizeof(float);
+            sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
+            offset += sampling.sampled.size * sizeof(llama_token);
+        } else {
+            sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+            offset += sampling.logits.size * sizeof(float);
 
-        sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
-        offset += sampling.sampled.size * sizeof(llama_token);
+            sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+            offset += sampling.probs.size * sizeof(float);
 
-        sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
-        offset += sampling.candidates.size * sizeof(llama_token);
+            sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
+            offset += sampling.sampled.size * sizeof(llama_token);
+
+            sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+            offset += sampling.candidates.size * sizeof(llama_token);
+        }
 
         // The count vectors keep track of the actual number of logits/probs/candidates
         // copied from the backend for each output row.
@@ -3426,9 +3492,14 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
-    // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
-    for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+    // every sampler builds n_outputs_max_per_seq chains, unless a homogeneous 2D batched plan applies
+    llama_sampler_batched_plan batched_plan;
+    if (llama_samplers_get_batched_plan(sampling.samplers, batched_plan)) {
+        res += 64u;
+    } else {
+        for (const auto & [seq_id, sampler] : sampling.samplers) {
+            res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        }
     }
 
     if (cparams.training) {
