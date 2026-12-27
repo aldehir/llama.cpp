@@ -71,6 +71,7 @@ enum common_peg_parse_result_type {
     COMMON_PEG_PARSE_RESULT_FAIL            = 0,
     COMMON_PEG_PARSE_RESULT_SUCCESS         = 1,
     COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT = 2,
+    COMMON_PEG_PARSE_RESULT_ERROR           = 3,
 };
 
 const char * common_peg_parse_result_type_name(common_peg_parse_result_type type);
@@ -163,6 +164,7 @@ struct common_peg_parse_result {
     bool fail() const { return type == COMMON_PEG_PARSE_RESULT_FAIL; }
     bool need_more_input() const { return type == COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT; }
     bool success() const { return type == COMMON_PEG_PARSE_RESULT_SUCCESS; }
+    bool error() const { return type == COMMON_PEG_PARSE_RESULT_ERROR; }
 };
 
 enum common_peg_parse_flags {
@@ -277,6 +279,8 @@ class common_peg_arena;
 
 // Parser variants
 struct common_peg_epsilon_parser {};
+
+struct common_peg_commit_parser {};
 
 struct common_peg_start_parser {};
 
@@ -394,6 +398,7 @@ struct common_peg_gbnf_parser {
 // Variant holding all parser types
 using common_peg_parser_variant = std::variant<
     common_peg_epsilon_parser,
+    common_peg_commit_parser,
     common_peg_start_parser,
     common_peg_end_parser,
     common_peg_literal_parser,
@@ -471,6 +476,10 @@ class common_peg_parser_builder {
     // Match nothing, always succeed.
     //   S -> ε
     common_peg_parser eps() { return add(common_peg_epsilon_parser{}); }
+
+    // Commits the enclosing sequence: any later failure becomes a non-backtracking error
+    // that preserves the partial AST parsed up to the failure point.
+    common_peg_parser commit() { return add(common_peg_commit_parser{}); }
 
     // Matches the start of the input.
     //   S -> ^

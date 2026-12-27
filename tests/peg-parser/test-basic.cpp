@@ -1,6 +1,8 @@
 #include "peg-parser.h"
 #include "tests.h"
 
+#include "json-schema-to-grammar.h"
+
 void test_basic(testing & t) {
     t.test("chars", [](testing & t) {
         // Test common escape sequences - newline
@@ -558,6 +560,77 @@ void test_basic(testing & t) {
 
             t.assert_true("result_square_is_success", result_square.success());
             t.assert_true("result_sharp_is_success", result_sharp.success());
+        });
+
+        // Test commit operator: non-backtracking error with partial AST preservation
+        t.test("commit", [](testing &t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) {
+                auto val  = p.tag("num", p.chars("[0-9]")) | p.tag("word", p.chars("[a-z]"));
+                auto call = p.tag("call", p.literal("<") + p.tag("name", p.chars("[a-z]")) + p.literal("{") + p.commit() + val + p.literal("}"));
+                auto step = call | p.tag("text", p.chars("[^<]", 1, -1)) | p.tag("text", p.any());
+                return p.zero_or_more(step);
+            });
+
+            // Failure before commit backtracks into fallback choice
+            {
+                common_peg_parse_context ctx("<foo ");
+                auto result = parser.parse(ctx);
+                t.assert_true("before commit backtracks to text", result.success());
+                t.assert_true("fallback produced text nodes", !result.nodes.empty());
+                t.assert_equal("fallback text tag", std::string("text"), ctx.ast.get(result.nodes[0]).tag);
+            }
+
+            // Inner choice after commit still backtracks normally between alternatives
+            {
+                common_peg_parse_context ctx("<foo{bar}");
+                auto result = parser.parse(ctx);
+                t.assert_true("inner choice after commit succeeds", result.success());
+            }
+
+            // Failure after commit escalates to ERROR without backtracking and preserves earlier + partial AST nodes
+            {
+                common_peg_parse_context ctx("hi <foo{bar!}");
+                auto result = parser.parse(ctx);
+                t.assert_true("after commit returns error", result.error());
+                t.assert_equal("error ends at failure offset", (size_t) 11, result.end);
+                t.assert_equal("preserves prior text and partial call", (size_t) 2, result.nodes.size());
+                t.assert_equal("prior node is text", std::string("text"), ctx.ast.get(result.nodes[0]).tag);
+                const auto & call_node = ctx.ast.get(result.nodes[1]);
+                t.assert_equal("second node is call", std::string("call"), call_node.tag);
+                t.assert_true("failing call node marked partial", call_node.is_partial);
+                t.assert_equal("partial call preserves name and value", (size_t) 2, call_node.children.size());
+                t.assert_equal("preserved name", std::string("foo"), std::string(ctx.ast.get(call_node.children[0]).text));
+                t.assert_equal("preserved value", std::string("bar"), std::string(ctx.ast.get(call_node.children[1]).text));
+            }
+
+            // Incremental streaming with packrat memoization: NEED_MORE_INPUT -> ERROR on bad char and on non-lenient EOF
+            {
+                common_peg_parse_context ctx("", COMMON_PEG_PARSE_FLAG_LENIENT);
+                ctx.incremental = true;
+                ctx.append("<foo{bar");
+                auto r1 = parser.parse(ctx);
+                t.assert_true("streaming partial needs more input", r1.need_more_input());
+
+                ctx.append("!");
+                auto r2 = parser.parse(ctx);
+                t.assert_true("streaming bad token after commit errors", r2.error());
+                t.assert_equal("streaming error preserves call node", (size_t) 1, r2.nodes.size());
+
+                common_peg_parse_context ctx_eof("", COMMON_PEG_PARSE_FLAG_LENIENT);
+                ctx_eof.incremental = true;
+                ctx_eof.append("<foo{bar");
+                t.assert_true("eof partial needs more input", parser.parse(ctx_eof).need_more_input());
+                ctx_eof.flags = COMMON_PEG_PARSE_FLAG_NONE;
+                auto r_eof = parser.parse(ctx_eof);
+                t.assert_true("eof non-lenient after commit errors", r_eof.error());
+                t.assert_equal("eof error preserves call node", (size_t) 1, r_eof.nodes.size());
+            }
+
+            // Commit emits nothing in GBNF
+            auto gbnf = build_grammar([&](const common_grammar_builder & b) {
+                parser.build_grammar(b);
+            });
+            t.assert_true("gbnf builds cleanly with commit", !gbnf.empty());
         });
     });
 }

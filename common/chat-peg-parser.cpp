@@ -1013,38 +1013,28 @@ common_chat_parse_result common_chat_parser::parse(const common_chat_input & inp
 
     auto parse_result = arena_.parse(ctx_);
 
-    auto map_ast = [&](common_chat_msg & msg) {
-        if (mapper_) {
-            mapper_(msg, ctx_.ast, parse_result);
-        } else {
-            common_chat_peg_mapper(msg).from_ast(ctx_.ast, parse_result);
-        }
-    };
-
-    if (parse_result.fail()) {
-        // During partial parsing, return partial results if any AST nodes were captured
-        // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
-        if (is_partial && parse_result.end > 0) {
-            common_chat_msg msg;
-            msg.role = "assistant";
-            map_ast(msg);
-
-            if (ctx_.is_debug()) {
-                fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx_.ast.dump().c_str());
-                fflush(stderr);
-            }
-            return { std::move(msg), true, 0 };
-        }
+    if (parse_result.fail() && (!is_partial || parse_result.end == 0)) {
         return { {}, false, parse_result.end };
     }
 
     common_chat_msg msg;
     msg.role = "assistant";
-    map_ast(msg);
+    if (mapper_) {
+        mapper_(msg, ctx_.ast, parse_result);
+    } else {
+        common_chat_peg_mapper(msg).from_ast(ctx_.ast, parse_result);
+    }
 
     if (ctx_.is_debug()) {
-        fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx_.ast.dump().c_str());
+        fprintf(stderr, "\nAST for %s parse (%s):\n%s\n",
+                is_partial ? "partial" : "full",
+                common_peg_parse_result_type_name(parse_result.type),
+                ctx_.ast.dump().c_str());
         fflush(stderr);
+    }
+
+    if (parse_result.error()) {
+        return { std::move(msg), false, parse_result.end };
     }
 
     return { std::move(msg), true, 0 };
