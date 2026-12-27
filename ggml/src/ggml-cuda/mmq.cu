@@ -476,13 +476,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 return ne11 < 192;
             case GGML_TYPE_Q1_0:
                 return ne11 < 512;
+            case GGML_TYPE_Q4_K:
+                return ne11 < 208;
             case GGML_TYPE_Q2_0:
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
             case GGML_TYPE_Q5_0:
             case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q3_K:
-            case GGML_TYPE_Q4_K:
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_IQ4_NL:
