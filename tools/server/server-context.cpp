@@ -4230,7 +4230,7 @@ private:
             }
         }
 
-        const bool want_separate = separate_prefill_decode && params_base.kv_unified && n_gen_ready >= 2 && n_prompt_ready > 0;
+        const bool want_separate = separate_prefill_decode && params_base.kv_unified && n_gen_ready >= 1 && n_prompt_ready > 0;
         const bool run_prefill_only = want_separate && !last_batch_was_prefill;
         const bool run_decode_only  = want_separate &&  last_batch_was_prefill;
 
