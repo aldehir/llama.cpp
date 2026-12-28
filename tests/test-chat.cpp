@@ -2770,7 +2770,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
         tst.test(
                "</think>\n\n"
-               "Let me inspect the current directory.\n"
                "<tool_call>\n"
                "<function=run_in_terminal>\n"
                "<parameter=command>\n"
@@ -2784,7 +2783,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 run_in_terminal_tool
         })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
-            .expect_content("Let me inspect the current directory.")
             .expect_tool_calls({
                 { "run_in_terminal", R"({"command": "pwd"})", {} },
             })
@@ -2877,7 +2875,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             tst.test(
                    "I need to run a terminal command.\n"
                    "</think>\n\n"
-                   "Let me inspect the current directory.\n"
                    "<tool_call>\n"
                    "<function=run_in_terminal>\n"
                    "<parameter=command>\n"
@@ -2893,7 +2890,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
                 .messages({ user_start, assistant_todos, tool_result, user_continue })
                 .expect_reasoning("I need to run a terminal command.")
-                .expect_content("Let me inspect the current directory.")
                 .expect_tool_calls({
                     { "run_in_terminal", R"({"command": "pwd"})", {} },
                 })

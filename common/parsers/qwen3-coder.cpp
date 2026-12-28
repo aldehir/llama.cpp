@@ -71,7 +71,6 @@ struct qwen3_coder_parser_builder {
     // Grammar-constrained framing: exact <tool_call> delimiters, closed set of allowed tools,
     // required/parallel constraints enforced by the sampler, and per-tool strict vs. loose bodies.
     parser build_tools_constrained() {
-        auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
         auto more       = inputs.parallel_tool_calls ? p.zero_or_more(tool_call_constrained()) : p.eps();
         auto starts     = tool_call_open();
         auto tool_calls = p.choice();
@@ -95,7 +94,12 @@ struct qwen3_coder_parser_builder {
         tool_calls |= p.trigger_rule("tool-calls",
             tool_call_open(), p.literal("\n") + tool_call_body_constrained() + more);
 
-        return start() + (reasoning() << p.content(p.until(content_end(starts))) << p.repeat(tool_calls, min_calls, 1));
+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            // Disallow free-form content before required tool calls so the model cannot stall in prose until max_tokens.
+            return start() + (reasoning() << tool_calls);
+        }
+
+        return start() + (reasoning() << p.content(p.until(content_end(starts))) << p.optional(tool_calls));
     }
 
     // Unconstrained (parse-only) framing: no grammar sampler is active, so every tool is loose,
