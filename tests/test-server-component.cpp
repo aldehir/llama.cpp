@@ -1,3 +1,4 @@
+#include "chat-peg-parser.h"
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -1979,6 +1980,148 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+//
+// task_result_state / server_response_reader stream freeze on parse error
+//
+
+static common_chat_params make_failing_tool_chat_params() {
+    common_chat_params params;
+    params.dialect = "TestFailingTool";
+    params.parser  = build_chat_peg_parser([](common_chat_peg_builder & p) {
+        auto opener = p.atomic(p.tool_open(p.literal("<call:") + p.tool_name(p.chars("[a-z_]", 1, -1)) + p.literal("{")));
+        auto arg    = p.tool_arg(p.tool_arg_open(p.tool_arg_name(p.chars("[a-z_]", 1, -1)) + p.literal(":")) +
+                                 p.tool_arg_string_value(p.until(p.literal("}") | p.literal("!"))) +
+                                 p.tool_arg_close(p.literal("}")));
+        auto tool   = p.tool(opener + p.tool_args(arg));
+        return p.choice({ tool });
+    });
+    return params;
+}
+
+static void test_stream_stop_on_parse_error(testing & t) {
+    t.test("streaming parse failure records error and holds state", [&](testing & t) {
+        auto params = make_failing_tool_chat_params();
+        task_result_state state(params.start_session());
+
+        std::vector<common_chat_msg_diff> diffs;
+        auto m1 = state.update_chat_msg(common_chat_input("<call:write{body:abc"), true, diffs);
+        t.assert_equal("one partial tool call emitted", (size_t) 1, m1.tool_calls.size());
+        t.assert_equal("tool name", std::string("write"), m1.tool_calls[0].name);
+        t.assert_true("initial diffs non-empty", !diffs.empty());
+        t.assert_true("no parse error yet", !state.parse_error);
+        const std::string prev_args = m1.tool_calls[0].arguments;
+
+        // "!" fails the tool arg parse and makes chat_session.feed() throw
+        diffs.clear();
+        auto m2 = state.update_chat_msg(common_chat_input("!trailing"), true, diffs);
+        t.assert_true("parse error recorded", state.parse_error);
+        t.assert_true("no diffs emitted on error", diffs.empty());
+        t.assert_equal("tool call count preserved", (size_t) 1, m2.tool_calls.size());
+        t.assert_equal("tool args held at last valid state", prev_args, m2.tool_calls[0].arguments);
+
+        // Subsequent partial and final chunks remain silent and preserve state
+        diffs.clear();
+        auto m3 = state.update_chat_msg(common_chat_input("more"), true, diffs);
+        t.assert_true("no diffs after parse error", diffs.empty());
+        t.assert_equal("args unchanged on partial", prev_args, m3.tool_calls[0].arguments);
+
+        diffs.clear();
+        auto m4 = state.update_chat_msg(common_chat_input(""), false, diffs);
+        t.assert_true("no diffs on finish after parse error", diffs.empty());
+        t.assert_equal("args unchanged on finish", prev_args, m4.tool_calls[0].arguments);
+    });
+
+    t.test("blocking parse failure still throws", [&](testing & t) {
+        common_chat_params params;
+        params.dialect = "TestStrict";
+        params.parser  = build_chat_peg_parser([](common_chat_peg_builder & p) {
+            return p.literal("OK") + p.end();
+        });
+        task_result_state state(params.start_session());
+
+        std::vector<common_chat_msg_diff> diffs;
+        bool threw = false;
+        try {
+            state.update_chat_msg(common_chat_input("BAD"), false, diffs);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        t.assert_true("blocking parse failure throws", threw);
+        t.assert_true("no parse error recorded on empty initial state", !state.parse_error);
+    });
+
+    t.test("response reader posts stop once on parse error", [&](testing & t) {
+        server_queue queue;
+        server_response response;
+
+        std::vector<std::pair<server_task_type, int>> seen_tasks;
+        queue.on_new_task([&](server_task && task, bool) {
+            seen_tasks.emplace_back(task.type, task.id_target);
+            if (task.type == SERVER_TASK_TYPE_STOP) {
+                queue.terminate();
+            }
+            return true;
+        });
+        queue.on_update_slots([]() {});
+
+        auto params = make_failing_tool_chat_params();
+        server_response_reader rd(queue, response, 1);
+
+        server_task cmpl(SERVER_TASK_TYPE_COMPLETION);
+        cmpl.id    = rd.get_new_id();
+        cmpl.index = 0;
+        const int cmpl_id = cmpl.id;
+        std::vector<server_task> tasks;
+        tasks.push_back(std::move(cmpl));
+        rd.post_tasks(std::move(tasks), params);
+
+        auto send_partial = [&](const std::string & text) {
+            auto res     = std::make_unique<server_task_result_cmpl_partial>();
+            res->id      = cmpl_id;
+            res->index   = 0;
+            res->content = common_chat_input(text);
+            response.send(std::move(res));
+        };
+        auto send_final = [&]() {
+            auto res   = std::make_unique<server_task_result_cmpl_final>();
+            res->id    = cmpl_id;
+            res->index = 0;
+            res->stop  = STOP_TYPE_EOS;
+            response.send(std::move(res));
+        };
+
+        send_partial("<call:write{body:abc");
+        send_partial("!leak");
+        send_partial("extra_queued");
+        send_final();
+
+        std::thread loop_thread([&]() { queue.start_loop(); });
+
+        auto r1 = rd.next([]() { return false; });
+        t.assert_true("chunk 1 received", r1 != nullptr && !rd.states[0].parse_error);
+
+        auto r2 = rd.next([]() { return false; });
+        t.assert_true("chunk 2 triggered parse error", r2 != nullptr && rd.states[0].parse_error);
+
+        auto r3 = rd.next([]() { return false; });
+        t.assert_true("chunk 3 drained silently", r3 != nullptr && !r3->is_stop());
+
+        auto r4 = rd.next([]() { return false; });
+        t.assert_true("final chunk received", r4 != nullptr && r4->is_stop());
+
+        loop_thread.join();
+
+        int stop_count = 0;
+        for (const auto & [type, target] : seen_tasks) {
+            if (type == SERVER_TASK_TYPE_STOP) {
+                stop_count++;
+                t.assert_equal("stop targets completion task", cmpl_id, target);
+            }
+        }
+        t.assert_equal("exactly one stop task posted", 1, stop_count);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -2003,6 +2146,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("stream_stop_on_parse_error",      test_stream_stop_on_parse_error);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

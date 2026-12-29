@@ -22,6 +22,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_TRANSCRIBE_RT,
     SERVER_TASK_TYPE_REALTIME, // a conversation over /v1/realtime, see server-realtime.cpp
     SERVER_TASK_TYPE_CANCEL,
+    SERVER_TASK_TYPE_STOP,
     SERVER_TASK_TYPE_CONTROL,
     SERVER_TASK_TYPE_NEXT_RESPONSE,
     SERVER_TASK_TYPE_METRICS,
@@ -143,6 +144,7 @@ struct task_result_state {
     common_chat_msg chat_msg;
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
+    bool parse_error = false;
 
     // for OpenAI Responses and Anthropic streaming API:
     // track output item / content block state across chunks
@@ -175,7 +177,7 @@ struct server_task {
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
 
-    // used by SERVER_TASK_TYPE_CANCEL
+    // used by SERVER_TASK_TYPE_CANCEL and SERVER_TASK_TYPE_STOP
     int id_target = -1;
     int id_slot   = -1;
 
@@ -388,8 +390,9 @@ struct server_task_result {
         // only used by server_task_result_cmpl_*
         return true;
     }
-    virtual void update(task_result_state &) {
-        // only used by server_task_result_cmpl_*
+    virtual bool update(task_result_state &) {
+        // only used by server_task_result_cmpl_*; returns false to stop generation early
+        return true;
     }
     virtual json to_json() = 0;
     virtual ~server_task_result() = default;
@@ -467,13 +470,14 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual json to_json() override;
 
-    virtual void update(task_result_state & state) override {
+    virtual bool update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
+        return true;
     }
 
     json to_json_non_oaicompat();
@@ -541,7 +545,7 @@ struct server_task_result_cmpl_partial : server_task_result {
         return false; // in stream mode, partial responses are not considered stop
     }
 
-    virtual void update(task_result_state & state) override;
+    virtual bool update(task_result_state & state) override;
 
     virtual json to_json() override;
 
