@@ -20,7 +20,7 @@ struct muse_dialect final : common_chat_dialect {
 
     common_chat_params init(
             const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const override;
+            const common_chat_generation_params & inputs) const override;
 };
 
 // Muse Glimmer and Muse Spark parser.
@@ -31,7 +31,7 @@ struct muse_dialect final : common_chat_dialect {
 //   <|start|>assistant to=user<|message|>CONTENT<|eom|>
 common_chat_params muse_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) const {
+        const common_chat_generation_params & inputs) const {
     common_chat_params data;
 
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();

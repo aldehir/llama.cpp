@@ -353,7 +353,7 @@ static void render_scenario(const common_chat_template & tmpl,
     LOG_ERR("Messages:\n%s\n", final_messages.dump(2).c_str());
 
     try {
-        generation_params inputs;
+        common_chat_generation_params inputs;
         inputs.messages                         = final_messages;
         inputs.add_generation_prompt            = add_generation_prompt;
         inputs.extra_context["enable_thinking"] = enable_thinking;
@@ -406,8 +406,8 @@ static void render_all_scenarios(const common_chat_template & tmpl,
     }
 }
 
-static generation_params prepare_debug_params(const debug_options & opts, const json & tools) {
-    generation_params params;
+static common_chat_generation_params prepare_debug_params(const debug_options & opts, const json & tools) {
+    common_chat_generation_params params;
     params.messages         = json::array({ build_debug_user_message() });
     params.reasoning_format = opts.enable_reasoning ? COMMON_REASONING_FORMAT_DEEPSEEK : COMMON_REASONING_FORMAT_NONE;
     params.enable_thinking  = opts.enable_reasoning;
@@ -448,9 +448,9 @@ static int debug_single_template(const debug_options & opts) {
 
         json tools = opts.with_tools ? build_tools_definition() : json();
 
-        generation_params params = prepare_debug_params(opts, tools);
+        common_chat_generation_params params = prepare_debug_params(opts, tools);
         common_chat_params            parser_data;
-        if (chat_template.dialect) {
+        if (chat_template.dialect && std::string(chat_template.dialect->name()) != "Autoparser") {
             LOG_ERR("\n");
             LOG_ERR("This template uses a specialized parser, analysis results will not be available.\n");
             parser_data = chat_template.dialect->init(chat_template, params);
@@ -2090,12 +2090,15 @@ static void test_string_only_arguments_analysis(testing & t) {
         {%- endfor -%}
     )", "", "");
 
-    if (t.assert_true("template analysis succeeded", tmpl.analysis != nullptr)) {
-        const auto & format = tmpl.analysis->tools.format;
-        t.assert_true("function name is the key", format.fun_name_is_key);
-        t.assert_equal("per call start", "<|tools_prefix|>", format.per_call_start);
-        t.assert_equal("per call end", "<|tools_suffix|>", format.per_call_end);
-    }
+    t.assert_equal("dialect", std::string("Autoparser"), std::string(tmpl.dialect->name()));
+
+    struct autoparser analysis;
+    analysis.analyze_template(tmpl);
+
+    const auto & format = analysis.tools.format;
+    t.assert_true("function name is the key", format.fun_name_is_key);
+    t.assert_equal("per call start", "<|tools_prefix|>", format.per_call_start);
+    t.assert_equal("per call end", "<|tools_suffix|>", format.per_call_end);
 }
 
 static void test_standard_json_tools_formats(testing & t) {
@@ -2579,7 +2582,7 @@ static void test_bailing_v3_tool_format(testing & t) {
     t.assert_equal("arg_value_suffix", "</arg_value>", analysis.tools.arguments.value_suffix);
     t.assert_true("intertag whitespace", analysis.tools.arguments.tolerate_intertag_whitespace);
 
-    generation_params inputs;
+    common_chat_generation_params inputs;
     inputs.tools = json::array({
         {
             { "type", "function" },

@@ -15,34 +15,49 @@ using json = common_json;
 
 namespace autoparser {
 
-parser_build_context::parser_build_context(common_chat_peg_builder & p, const generation_params & inputs) :
+parser_build_context::parser_build_context(common_chat_peg_builder & p, const common_chat_generation_params & inputs) :
     p(p),
     inputs(inputs),
     reasoning_parser(p.eps()) {}
 
-common_chat_params peg_generator::generate_parser(const common_chat_template &    tmpl,
-                                                  const struct generation_params & inputs) {
+common_chat_params peg_generator::generate_parser(const common_chat_template &          tmpl,
+                                                  const common_chat_generation_params & inputs) {
     // Run differential analysis to extract template structure
     struct autoparser autoparser;
     autoparser.analyze_template(tmpl);
     return generate_parser(tmpl, inputs, autoparser);
 }
 
-common_chat_params peg_generator::generate_parser(const common_chat_template &    tmpl,
-                                                  const struct generation_params & inputs,
-                                                  const autoparser &              autoparser) {
-    // Create the result structure
+common_chat_params peg_generator::generate_parser(const common_chat_template &          tmpl,
+                                                  const common_chat_generation_params & inputs,
+                                                  const autoparser &                    autoparser) {
     common_chat_params data;
+    data.dialect           = "Autoparser";
     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
-    data.dialect           = "Autoparser";
     data.preserved_tokens  = autoparser.preserved_tokens;
     data.additional_stops.insert(data.additional_stops.end(),
         autoparser.additional_stops.begin(), autoparser.additional_stops.end());
 
+    if (!autoparser.assistant_start.empty()) {
+        data.message_delimiters.add(COMMON_CHAT_ROLE_ASSISTANT, autoparser.assistant_start);
+    }
+    if (!autoparser.user_start.empty()) {
+        data.message_delimiters.add(COMMON_CHAT_ROLE_USER, autoparser.user_start);
+    }
+
+    data.supports_thinking = autoparser.reasoning.mode != reasoning_mode::NONE;
+    if (data.supports_thinking) {
+        data.thinking_start_tag = trim_whitespace(autoparser.reasoning.start);
+        auto end_tag = trim_whitespace(autoparser.reasoning.end);
+        if (!end_tag.empty()) {
+            data.thinking_end_tags = {std::move(end_tag)};
+        }
+    }
+
     std::string parser_generation_prompt = data.generation_prompt;
 
-    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.continue_msg.empty()) {
+    if (inputs.has_continuation()) {
         // Build up generation prompt manually
         const auto & msg = inputs.continue_msg;
 
@@ -109,7 +124,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     return data;
 }
 
-common_peg_arena autoparser::build_parser(const generation_params & inputs, const std::string & generation_prompt) const {
+common_peg_arena autoparser::build_parser(const common_chat_generation_params & inputs, const std::string & generation_prompt) const {
     if (!analysis_complete) {
         throw std::invalid_argument("Cannot call build_parser on autoparser without performing analysis first, call analyze_template(...)");
     }
@@ -491,3 +506,48 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
 }
 
 }  // namespace autoparser
+
+namespace {
+
+struct autoparser_dialect final : common_chat_dialect {
+    std::unique_ptr<autoparser::autoparser> analysis;
+    std::string                             analysis_error;
+
+    explicit autoparser_dialect(const common_chat_template & tmpl) {
+        // The analysis depends only on the template, so run it once here instead of on every apply.
+        // A failure is kept for init() to report, so a bad template still loads like it did before.
+        try {
+            analysis = std::make_unique<autoparser::autoparser>();
+            analysis->analyze_template(tmpl);
+        } catch (const std::exception & e) {
+            analysis.reset();
+            analysis_error = e.what();
+        }
+    }
+
+    const char * name() const override { return "Autoparser"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const common_chat_generation_params & inputs) const override {
+        if (!analysis) {
+            throw std::invalid_argument("Unable to generate parser for this template. Automatic parser generation failed: " + analysis_error);
+        }
+
+        try {
+            LOG_DBG("%s: using differential autoparser\n", __func__);
+            auto data = autoparser::peg_generator::generate_parser(tmpl, inputs, *analysis);
+            const auto & arena = data.parser;
+            LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), data.generation_prompt.c_str());
+            return data;
+        } catch (const std::exception & e) {
+            throw std::invalid_argument(std::string("Unable to generate parser for this template. Automatic parser generation failed: ") + e.what());
+        }
+    }
+};
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_autoparser(const common_chat_template & tmpl) {
+    return std::make_unique<autoparser_dialect>(tmpl);
+}
