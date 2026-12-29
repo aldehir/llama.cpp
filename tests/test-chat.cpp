@@ -3092,6 +3092,10 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     {
         // Ministral-3-14B-Reasoning-2512
         auto tst = peg_tester("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", detailed_debug);
+        const std::vector<std::string> ministral3_specials = {
+            "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]",
+        };
+        tst.specials(ministral3_specials);
 
         tst.test("Hello, world!\nWhat's up?").expect(message_assist).expect_reconstruction().run();
 
@@ -3190,6 +3194,210 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .continue_final_message(COMMON_CHAT_CONTINUATION_REASONING)
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        // tool_grammar=OFF: unconstrained parallel calls with preamble, extra params, and undeclared/namespaced tool
+        tst.test(
+               "[THINK]Check both.[/THINK]"
+               "Checking both.\n"
+               R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1, "extra": true})"
+               "\n"
+               R"([TOOL_CALLS]ns.undeclared_tool[ARGS]{"x": 42})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_reasoning("Check both.")
+            .expect_content("Checking both.\n")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1, "extra": true})", {} },
+                { "ns.undeclared_tool", R"({"x": 42})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF with mixed strict + non-strict tools and allowed_tools re-attaches grammar
+        {
+            common_chat_tool strict_fn = special_function_tool;
+            strict_fn.name             = "strict_fn";
+            strict_fn.strict           = true;
+
+            common_chat_tool loose_fn = special_function_tool;
+            loose_fn.name             = "loose_fn";
+            loose_fn.strict           = false;
+
+            common_chat_tool_choice restricted_auto;
+            restricted_auto.mode    = COMMON_CHAT_TOOL_CHOICE_AUTO;
+            restricted_auto.allowed = { "strict_fn", "loose_fn" };
+
+            tst.test(R"([TOOL_CALLS]loose_fn[ARGS]{"extra": 99})")
+                .tools({ strict_fn, loose_fn, special_function_tool })
+                .parallel_tool_calls(true)
+                .tool_choice(restricted_auto)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    R"([TOOL_CALLS]strict_fn[ARGS]{"extra": 99})",
+                    R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})",
+                })
+                .expect_tool_calls({
+                    { "loose_fn", R"({"extra": 99})", {} },
+                })
+                .run();
+        }
+
+        // tool_grammar=OFF: malformed JSON after a committed tool opener returns error with partial AST preserved
+        tst.test(
+               "[THINK]Plan[/THINK]"
+               R"([TOOL_CALLS]special_function[ARGS]{"arg1": "abc[TOOL_CALLS]oops)")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_error()
+            .expect_reasoning("Plan")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": "abc)", {} },
+            })
+            .run();
+    }
+
+    {
+        // NemoChonk-Nano-95B-A7B-Preview
+        auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", detailed_debug);
+        tst.specials({ "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" });
+
+        // NemoChonk emits bare JSON (no markdown fences) for response_format
+        tst.test(
+               "[THINK]Output raw JSON.[/THINK]"
+               R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("Output raw JSON.")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // response_format strict=false under tool_grammar=OFF attaches no grammar on NemoChonk
+        tst.test(
+               "[THINK]Output loose JSON.[/THINK]"
+               R"({"amount": 123.45, "date": "2025-12-03", "extra": true})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .json_schema_strict(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_reasoning("Output loose JSON.")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03", "extra": true})")
+            .run();
+
+        // tool_grammar=LOOSE: constrains [TOOL_CALLS] framing while allowing undeclared tool names
+        tst.test(R"([TOOL_CALLS]undeclared_fn[ARGS]{"x": 1})")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_LOOSE)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                R"([TOOL_CALLS]undeclared_fn[ARGS]not_json)",
+            })
+            .expect_tool_calls({
+                { "undeclared_fn", R"({"x": 1})", {} },
+            })
+            .run();
+
+        // response_format strict=false under tool_grammar=LOOSE constrains object shape without full schema
+        tst.test(
+               "[THINK]Output loose JSON.[/THINK]"
+               R"({"amount": 123.45, "extra": true})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .json_schema_strict(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_LOOSE)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                "[THINK]Nope.[/THINK]plain text instead of JSON",
+            })
+            .expect_reasoning("Output loose JSON.")
+            .expect_content(R"({"amount": 123.45, "extra": true})")
+            .run();
+
+        // Combined tools + response_format (rf strict, tools loose): grammar allows loose tool calls and strict JSON
+        tst.test(
+               "[THINK]Look up first.[/THINK]"
+               R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1, "extra": true})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .json_schema_strict(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                R"([THINK]Bad final JSON.[/THINK]{"amount": "not_a_number"})",
+                R"([THINK]Unclosed think{"amount": 123.45, "date": "2025-12-03"})",
+            })
+            .expect_reasoning("Look up first.")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1, "extra": true})", {} },
+            })
+            .run();
+
+        // Combined tools + response_format (rf loose, tool strict): enforces strict tool schema, keeps final JSON loose
+        {
+            common_chat_tool strict_fn = special_function_tool;
+            strict_fn.strict           = true;
+
+            tst.test(
+                   "[THINK]Done.[/THINK]"
+                   R"({"amount": 123.45, "extra": true})")
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .parallel_tool_calls(true)
+                .tools({ strict_fn })
+                .json_schema(invoice_schema)
+                .json_schema_strict(false)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    R"([THINK]Bad tool.[/THINK][TOOL_CALLS]special_function[ARGS]{"extra": 1})",
+                })
+                .expect_reasoning("Done.")
+                .expect_content(R"({"amount": 123.45, "extra": true})")
+                .run();
+        }
+
+        // Combined tools + response_format (both loose, auto, parallel): no grammar attached
+        tst.test(
+               "[THINK]Direct answer.[/THINK]"
+               R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .json_schema_strict(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_reasoning("Direct answer.")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // Combined tools + response_format with tool_choice=required rejects final JSON in favor of tool calls
+        tst.test(
+               "[THINK]Must call.[/THINK]"
+               R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .json_schema(invoice_schema)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                R"([THINK]Skip tool.[/THINK]{"amount": 123.45, "date": "2025-12-03"})",
+            })
+            .expect_reasoning("Must call.")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+            })
             .run();
     }
 
@@ -10391,11 +10599,34 @@ static void test_template_generation_prompt() {
         check(tmpls, continuation_reasoning(), "<|start|>assistant<|channel|>analysis<|message|>I'm");
     }
 
-    {
-        auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+    for (const char * tmpl : {
+             "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja",
+             "models/templates/mistralai-NemoChonk.jinja",
+         }) {
+        auto tmpls = read_templates(tmpl);
         check(tmpls, basic(),                  "");
         check(tmpls, continuation_content(),   "[THINK]I'm thinking[/THINK]Hello, ");
         check(tmpls, continuation_reasoning(), "[THINK]I'm");
+    }
+
+    {
+        auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_response_format").get<bool>());
+    }
+
+    {
+        auto tmpls = read_templates("models/templates/mistralai-NemoChonk.jinja");
+        const auto caps = common_chat_templates_get_caps(tmpls.get());
+        assert_equals(true, caps.at("supports_response_format").get<bool>());
+        assert_equals(std::string(R"(["low","high","max"])"),
+                      caps.at("reasoning_effort_levels").dump());
+
+        common_chat_templates_inputs rf_inputs;
+        rf_inputs.messages    = { message_user };
+        rf_inputs.json_schema = R"({"type":"object","properties":{"answer":{"type":"string"}}})";
+        auto rf_params = common_chat_templates_apply(tmpls.get(), rf_inputs);
+        assert_contains(rf_params.prompt.str(), "[MODEL_SETTINGS]");
+        assert_contains(rf_params.prompt.str(), R"("json_schema": {"type": "object", "properties": {"answer": {"type": "string"}}})");
     }
 
     {
