@@ -2025,6 +2025,9 @@ const common_chat_msg & common_chat_session::parse_input(bool is_partial) {
         const size_t offset = std::min(parsed.error_pos, input.text.size());
         LOG_WRN("%s: unparsed %s output: %s\n", __func__, name, input.text.substr(offset).c_str());
         LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, name, input.text.c_str());
+        if (!parsed.msg.empty()) {
+            result = std::move(parsed.msg);
+        }
         throw std::runtime_error(std::string("The model produced output that does not match the expected ") + name + " format");
     }
     if (!is_partial) {

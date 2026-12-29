@@ -25,6 +25,7 @@ const char * common_peg_parse_result_type_name(common_peg_parse_result_type type
         case COMMON_PEG_PARSE_RESULT_FAIL:            return "fail";
         case COMMON_PEG_PARSE_RESULT_SUCCESS:         return "success";
         case COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT: return "need_more_input";
+        case COMMON_PEG_PARSE_RESULT_ERROR:           return "error";
         default:                                      return "unknown";
     }
 }
@@ -380,6 +381,10 @@ struct parser_executor {
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos);
     }
 
+    common_peg_parse_result operator()(const common_peg_commit_parser & /* p */) const {
+        return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos);
+    }
+
     common_peg_parse_result operator()(const common_peg_start_parser & /* p */) const {
         return common_peg_parse_result(
             start_pos == 0 ? COMMON_PEG_PARSE_RESULT_SUCCESS : COMMON_PEG_PARSE_RESULT_FAIL,
@@ -465,11 +470,16 @@ struct parser_executor {
         ctx.parse_depth++;
 
         auto pos = start_pos;
+        bool committed = false;
         std::vector<common_peg_ast_id> nodes;
         std::vector<common_peg_invalid_utf8> invalid_utf8;
 
         for (size_t i = 0; i < p.children.size(); i++) {
             const auto & child_id = p.children[i];
+            if (std::holds_alternative<common_peg_commit_parser>(arena.get(child_id))) {
+                committed = true;
+                continue;
+            }
             if (ctx.is_debug()) {
                 fprintf(stderr, "%sSEQ child %zu: %s\n", debug_indent().c_str(), i, arena.dump(child_id).c_str());
             }
@@ -482,6 +492,12 @@ struct parser_executor {
 
             if (result.fail()) {
                 ctx.parse_depth--;
+                if (committed) {
+                    if (ctx.is_debug()) {
+                        fprintf(stderr, "%sSEQ -> ERROR (committed)\n", debug_indent().c_str());
+                    }
+                    return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_ERROR, start_pos, result.end, std::move(nodes), std::move(invalid_utf8));
+                }
                 if (ctx.is_debug()) {
                     fprintf(stderr, "%sSEQ -> FAIL\n", debug_indent().c_str());
                 }
@@ -493,12 +509,13 @@ struct parser_executor {
             }
             invalid_utf8.insert(invalid_utf8.end(), result.invalid_utf8.begin(), result.invalid_utf8.end());
 
-            if (result.need_more_input()) {
+            if (result.need_more_input() || result.error()) {
                 ctx.parse_depth--;
                 if (ctx.is_debug()) {
-                    fprintf(stderr, "%sSEQ -> NEED_MORE\n", debug_indent().c_str());
+                    fprintf(stderr, "%sSEQ -> %s\n", debug_indent().c_str(),
+                            common_peg_parse_result_type_name(result.type));
                 }
-                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, result.end, std::move(nodes), std::move(invalid_utf8));
+                return common_peg_parse_result(result.type, start_pos, result.end, std::move(nodes), std::move(invalid_utf8));
             }
 
             pos = result.end;
@@ -594,7 +611,7 @@ struct parser_executor {
                 continue;
             }
 
-            if (result.need_more_input()) {
+            if (result.need_more_input() || result.error()) {
                 if (!result.nodes.empty()) {
                     nodes.insert(nodes.end(), result.nodes.begin(), result.nodes.end());
                 }
@@ -602,10 +619,10 @@ struct parser_executor {
 
                 ctx.parse_depth--;
                 if (ctx.is_debug()) {
-                    fprintf(stderr, "%sREPEAT -> NEED_MORE (count=%d, nodes=%zu)\n", debug_indent().c_str(),
-                            match_count, nodes.size());
+                    fprintf(stderr, "%sREPEAT -> %s (count=%d, nodes=%zu)\n", debug_indent().c_str(),
+                            common_peg_parse_result_type_name(result.type), match_count, nodes.size());
                 }
-                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, result.end, std::move(nodes), std::move(invalid_utf8));
+                return common_peg_parse_result(result.type, start_pos, result.end, std::move(nodes), std::move(invalid_utf8));
             }
 
             // Child failed - stop trying
@@ -654,9 +671,9 @@ struct parser_executor {
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
         }
 
-        if (result.need_more_input()) {
+        if (result.need_more_input() || result.error()) {
             // Propagate - need to know what child would match before negating
-            return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos);
+            return common_peg_parse_result(result.type, start_pos);
         }
 
         // Child failed, so negation succeeds
@@ -940,7 +957,7 @@ struct parser_executor {
     // Parse content, then the first branch whose delimiter and rest follow it, like C (D1 R1 | D2 R2 | ...)
     common_peg_parse_result parse_through(const common_peg_until_parser & p) const {
         auto content = arena.parse(p.content, ctx, start_pos);
-        if (content.fail() || content.need_more_input()) {
+        if (!content.success()) {
             return content;
         }
 
@@ -963,8 +980,8 @@ struct parser_executor {
                 nodes.insert(nodes.end(), result.nodes.begin(), result.nodes.end());
                 invalid_utf8.insert(invalid_utf8.end(), result.invalid_utf8.begin(), result.invalid_utf8.end());
                 end = result.end;
-                if (result.need_more_input()) {
-                    return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, end, std::move(nodes), std::move(invalid_utf8));
+                if (result.need_more_input() || result.error()) {
+                    return common_peg_parse_result(result.type, start_pos, end, std::move(nodes), std::move(invalid_utf8));
                 }
             }
             if (matched) {
@@ -1007,7 +1024,7 @@ struct parser_executor {
                 result.end,
                 text,
                 std::move(result.nodes),
-                result.need_more_input(),
+                result.need_more_input() || result.error(),
                 result.invalid_utf8
             );
 
@@ -1037,7 +1054,7 @@ struct parser_executor {
                 result.end,
                 text,
                 std::move(result.nodes),
-                result.need_more_input(),
+                result.need_more_input() || result.error(),
                 result.invalid_utf8
             );
 
@@ -1054,7 +1071,7 @@ struct parser_executor {
 
     common_peg_parse_result operator()(const common_peg_atomic_parser & p) {
         auto result = arena.parse(p.child, ctx, start_pos);
-        if (result.need_more_input()) {
+        if (result.need_more_input() || result.error()) {
             // Clear nodes so they don't propagate up.
             result.nodes.clear();
         }
@@ -1218,6 +1235,7 @@ void common_peg_arena::resolve_refs() {
             } else if constexpr (std::is_same_v<T, common_peg_schema_parser>) {
                 p.child = resolve_ref(p.child);
             } else if constexpr (std::is_same_v<T, common_peg_epsilon_parser> ||
+                                 std::is_same_v<T, common_peg_commit_parser> ||
                                  std::is_same_v<T, common_peg_start_parser> ||
                                  std::is_same_v<T, common_peg_end_parser> ||
                                  std::is_same_v<T, common_peg_ref_parser> ||
@@ -1261,6 +1279,8 @@ std::string common_peg_arena::dump_impl(common_peg_parser_id                    
 
         if constexpr (std::is_same_v<T, common_peg_epsilon_parser>) {
             return "Epsilon";
+        } else if constexpr (std::is_same_v<T, common_peg_commit_parser>) {
+            return "Commit";
         } else if constexpr (std::is_same_v<T, common_peg_start_parser>) {
             return "Start";
         } else if constexpr (std::is_same_v<T, common_peg_end_parser>) {
@@ -2079,6 +2099,7 @@ static void collect_reachable(
             using T = std::decay_t<decltype(p)>;
 
             if constexpr (std::is_same_v<T, common_peg_epsilon_parser> ||
+                          std::is_same_v<T, common_peg_commit_parser> ||
                           std::is_same_v<T, common_peg_start_parser> ||
                           std::is_same_v<T, common_peg_end_parser> ||
                           std::is_same_v<T, common_peg_literal_parser> ||
@@ -2174,6 +2195,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
             using T = std::decay_t<decltype(p)>;
 
             if constexpr (std::is_same_v<T, common_peg_epsilon_parser> ||
+                          std::is_same_v<T, common_peg_commit_parser> ||
                           std::is_same_v<T, common_peg_start_parser> ||
                           std::is_same_v<T, common_peg_end_parser>) {
                 return "";
