@@ -5422,6 +5422,21 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
             .run();
+
+        // Post-tool-result turn (generation prompt is "\n\n<think>" without <｜Assistant｜>)
+        {
+            common_chat_msg tool_result_msg;
+            tool_result_msg.role    = "tool";
+            tool_result_msg.content = "14:30 JST";
+            tst.test("Got the time</think>It is 14:30 JST.")
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .enable_thinking(true)
+                .tools({ get_time_tool })
+                .messages({ message_user, message_with_tool_calls("get_time", R"({"city": "Tokyo"})"), tool_result_msg })
+                .expect_reasoning("Got the time")
+                .expect_content("It is 14:30 JST.")
+                .run();
+        }
     }
 
     // DeepSeek V4 tests - same DSML markup as V3.2, but the tool call block is named
@@ -5445,6 +5460,15 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ get_time_tool })
             .json_schema(invoice_schema)
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // Bare JSON response_format (without markdown fences)
+        tst.test(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .json_schema(invoice_schema)
+            .expect_grammar()
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
 
@@ -5574,6 +5598,153 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("Let me check the time")
             .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
             .run();
+
+        // tool_grammar=OFF: no grammar when auto + parallel + non-strict; extra/reordered params,
+        // string="true" coercion on declared non-string params, dynamic string="true|false", and undeclared tool
+        tst.test(
+               "Plan</think>Calling tools.\n\n"
+               "<｜DSML｜tool_calls>\n"
+               "<｜DSML｜invoke name=\"special_function\">\n"
+               "<｜DSML｜parameter name=\"extra\" string=\"true\">hello</｜DSML｜parameter>\n"
+               "<｜DSML｜parameter name=\"arg1\" string=\"true\">1</｜DSML｜parameter>\n"
+               "<｜DSML｜parameter name=\"note\" string=\"false\">null</｜DSML｜parameter>\n"
+               "</｜DSML｜invoke>\n"
+               "<｜DSML｜invoke name=\"hallucinated_tool\">\n"
+               "<｜DSML｜parameter name=\"items\" string=\"false\">[1, 2]</｜DSML｜parameter>\n"
+               "</｜DSML｜invoke>\n"
+               "</｜DSML｜tool_calls>")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_no_grammar()
+            .expect_reasoning("Plan")
+            .expect_content("Calling tools.")
+            .expect_tool_calls({
+                { "special_function", R"({"extra": "hello", "arg1": 1, "note": null})", {} },
+                { "hallucinated_tool", R"({"items": [1, 2]})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF with reasoning_format=NONE keeps <think> in content while extracting tool calls
+        tst.test(
+               "Thinking</think>\n\n"
+               "<｜DSML｜tool_calls>\n"
+               "<｜DSML｜invoke name=\"special_function\">\n"
+               "<｜DSML｜parameter name=\"arg1\" string=\"false\">1</｜DSML｜parameter>\n"
+               "</｜DSML｜invoke>\n"
+               "</｜DSML｜tool_calls>")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_no_grammar()
+            .expect_content("<think>Thinking</think>")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        // tool_grammar=OFF: stray/quoted DSML markers in prose stay in content
+        tst.test("Explain</think>Use <｜DSML｜tool_calls> blocks.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"foo\">not a call")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_no_grammar()
+            .expect_reasoning("Explain")
+            .expect_content("Use <｜DSML｜tool_calls> blocks.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"foo\">not a call")
+            .run();
+
+        // tool_grammar=OFF: malformed JSON after string="false"> fails via commit without backtracking,
+        // preserving reasoning and earlier parsed tool calls
+        tst.test(
+               "Plan</think>\n\n"
+               "<｜DSML｜tool_calls>\n"
+               "<｜DSML｜invoke name=\"get_time\">\n"
+               "<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n"
+               "</｜DSML｜invoke>\n"
+               "<｜DSML｜invoke name=\"special_function\">\n"
+               "<｜DSML｜parameter name=\"arg1\" string=\"false\">{bad}</｜DSML｜parameter>\n"
+               "</｜DSML｜invoke>\n"
+               "</｜DSML｜tool_calls>")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ get_time_tool, special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_no_grammar()
+            .expect_error()
+            .expect_reasoning("Plan")
+            .expect_tool_calls({
+                { "get_time", R"({"city": "Paris"})", {} },
+                { "special_function", "", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF with parallel_tool_calls=false attaches grammar while keeping non-strict args loose
+        tst.test(
+               "<｜DSML｜tool_calls>\n"
+               "<｜DSML｜invoke name=\"special_function\">\n"
+               "<｜DSML｜parameter name=\"arg1\" string=\"true\">not_a_number</｜DSML｜parameter>\n"
+               "<｜DSML｜parameter name=\"extra\" string=\"false\">99</｜DSML｜parameter>\n"
+               "</｜DSML｜invoke>\n"
+               "</｜DSML｜tool_calls>")
+            .enable_thinking(false)
+            .parallel_tool_calls(false)
+            .tools({ special_function_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_grammar()
+            .expect_tool_calls({ { "special_function", R"({"arg1": "not_a_number", "extra": 99})", {} } })
+            .run();
+
+        // tool_grammar=OFF with mixed strict (union + reordered required + interleaved optional) + loose tools
+        {
+            common_chat_tool strict_union_tool;
+            strict_union_tool.name        = "record_event";
+            strict_union_tool.description = "Record an event";
+            strict_union_tool.strict      = true;
+            strict_union_tool.parameters  = R"({
+                "type": "object",
+                "properties": {
+                    "opt": {"type": "boolean"},
+                    "title": {"type": "string"},
+                    "note": {"type": ["string", "null"]}
+                },
+                "required": ["title", "note"],
+                "additionalProperties": false
+            })";
+
+            tst.test(
+                   "<｜DSML｜tool_calls>\n"
+                   "<｜DSML｜invoke name=\"record_event\">\n"
+                   "<｜DSML｜parameter name=\"note\" string=\"false\">null</｜DSML｜parameter>\n"
+                   "<｜DSML｜parameter name=\"opt\" string=\"false\">true</｜DSML｜parameter>\n"
+                   "<｜DSML｜parameter name=\"title\" string=\"true\">deploy</｜DSML｜parameter>\n"
+                   "</｜DSML｜invoke>\n"
+                   "<｜DSML｜invoke name=\"record_event\">\n"
+                   "<｜DSML｜parameter name=\"title\" string=\"true\">done</｜DSML｜parameter>\n"
+                   "<｜DSML｜parameter name=\"note\" string=\"true\">ok</｜DSML｜parameter>\n"
+                   "</｜DSML｜invoke>\n"
+                   "<｜DSML｜invoke name=\"special_function\">\n"
+                   "<｜DSML｜parameter name=\"extra\" string=\"false\">99</｜DSML｜parameter>\n"
+                   "</｜DSML｜invoke>\n"
+                   "</｜DSML｜tool_calls>")
+                .enable_thinking(false)
+                .parallel_tool_calls(true)
+                .tools({ strict_union_tool, special_function_tool })
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .expect_grammar()
+                .expect_tool_calls({
+                    { "record_event", R"({"note": null, "opt": true, "title": "deploy"})", {} },
+                    { "record_event", R"({"title": "done", "note": "ok"})", {} },
+                    { "special_function", R"({"extra": 99})", {} },
+                })
+                .run();
+        }
     }
 
     // DeepSeek V4.1: V4 behaviour, DSML tag names with a leading space
@@ -5670,6 +5841,136 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ get_time_tool })
             .expect_reasoning("Let me check the time")
             .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+            .run();
+
+        // V4.1 response_format emits bare JSON (both thinking on and off)
+        tst.test(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .json_schema(invoice_schema)
+            .expect_grammar()
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        tst.test(std::string("Formatting invoice</think>") + R"({"amount": 123.45, "date": "2025-12-03"})")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .json_schema(invoice_schema)
+            .expect_grammar()
+            .expect_reasoning("Formatting invoice")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // V4.1 response_format strict=false under tool_grammar=OFF attaches no grammar
+        tst.test(std::string("Loose JSON</think>") + R"({"amount": 123.45, "date": "2025-12-03", "extra": true})")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .json_schema(invoice_schema)
+            .json_schema_strict(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_reasoning("Loose JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03", "extra": true})")
+            .run();
+
+        // Combined tools + response_format (rf strict, tools loose): allows loose tool calls, rejects bad JSON & unclosed think->JSON
+        tst.test(
+               "Look up first.</think>\n\n"
+               "<｜DSML｜ calls>\n"
+               "<｜DSML｜ invoke name=\"special_function\">\n"
+               "<｜DSML｜ parameter name=\"arg1\" string=\"false\">1</｜DSML｜ parameter>\n"
+               "<｜DSML｜ parameter name=\"extra\" string=\"true\">ok</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n"
+               "</｜DSML｜ calls>")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .json_schema_strict(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                R"(Bad JSON</think>{"amount": "not_a_number"})",
+                R"(Unclosed think{"amount": 123.45, "date": "2025-12-03"})",
+            })
+            .expect_reasoning("Look up first.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1, "extra": "ok"})", {} } })
+            .run();
+
+        // Combined tools + response_format (rf loose, tool strict): enforces strict tool schema, keeps final JSON loose
+        {
+            common_chat_tool strict_fn = special_function_tool;
+            strict_fn.strict           = true;
+
+            tst.test(std::string("Done.</think>") + R"({"amount": 123.45, "extra": true})")
+                .enable_thinking(true)
+                .parallel_tool_calls(true)
+                .tools({ strict_fn })
+                .json_schema(invoice_schema)
+                .json_schema_strict(false)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    "Bad tool</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"special_function\">\n<｜DSML｜ parameter name=\"extra\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                })
+                .expect_reasoning("Done.")
+                .expect_content(R"({"amount": 123.45, "extra": true})")
+                .run();
+        }
+
+        // Combined tools + response_format (both loose, auto, parallel): unconstrained
+        tst.test(std::string("Direct answer.</think>") + R"({"amount": 123.45, "date": "2025-12-03"})")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .json_schema_strict(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_no_grammar()
+            .expect_reasoning("Direct answer.")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // Combined tools + response_format with tool_choice=required forces a tool call
+        tst.test(
+               "Must call.</think>\n\n"
+               "<｜DSML｜ calls>\n"
+               "<｜DSML｜ invoke name=\"special_function\">\n"
+               "<｜DSML｜ parameter name=\"arg1\" string=\"false\">1</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n"
+               "</｜DSML｜ calls>")
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .json_schema(invoice_schema)
+            .json_schema_strict(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                R"(No call</think>{"amount": 123.45, "date": "2025-12-03"})",
+            })
+            .expect_reasoning("Must call.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        // tool_grammar=OFF on V4.1: leading-space DSML tags with undeclared tool
+        tst.test(
+               "<｜DSML｜ calls>\n"
+               "<｜DSML｜ invoke name=\"ns::custom_tool\">\n"
+               "<｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n"
+               "</｜DSML｜ calls>")
+            .enable_thinking(false)
+            .parallel_tool_calls(true)
+            .tools({ get_time_tool })
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_no_grammar()
+            .expect_tool_calls({ { "ns::custom_tool", R"({"k": "v"})", {} } })
             .run();
     }
 
@@ -10164,6 +10465,7 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "<｜Assistant｜><think>");
         check(tmpls, continuation_content(),   "<｜Assistant｜><think>I'm thinking</think>Hello, ");
         check(tmpls, continuation_reasoning(), "<｜Assistant｜><think>I'm");
+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_response_format").get<bool>());
     }
 
     const std::string deepseek_v4_reasoning_effort_max = "Reasoning Effort: Absolute maximum";
@@ -10561,6 +10863,45 @@ static void test_deepseek_v4_1_message_fields() {
 
     assert_equals(std::string("<｜User｜>a\n\n<__media__>\n\nb<｜Assistant｜></think>"),
                   render(R"([{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "media_marker", "text": "<__media__>"}, {"type": "text", "text": "b"}]}])", true));
+
+    // adjust_caps() advertises clean ordered levels and keeps rejected empty so mapped levels reach init().
+    {
+        const auto caps = common_chat_templates_get_caps(tmpls.get());
+        assert_equals(true, caps.at("supports_response_format").get<bool>());
+        assert_equals(json(std::vector<std::string>{ "low", "high", "max" }).dump(), caps.at("reasoning_effort_levels").dump());
+        assert_equals(json::array().dump(), caps.at("reasoning_effort_rejected").dump());
+    }
+    // Official V4.1-Flash-1017/1214 aliased effort_map must still advertise ["low", "high", "max"] (not ["xhigh", "low", "max"]).
+    {
+        const std::string tmpl_1214 = R"({%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+{%- set effort_map = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100} -%}
+{%- if reasoning_effort is string and reasoning_effort in effort_map -%}{%- set budget = effort_map[reasoning_effort] -%}{%- else -%}{{- raise_exception("bad") -}}{%- endif -%}
+{%- for m in messages -%}<｜User｜>{{ m.content }}{%- endfor -%}
+{%- if false -%}<｜DSML｜ calls>{%- endif -%}
+Reasoning Effort: {{ budget }}<｜Assistant｜>{%- if enable_thinking -%}<think>{%- else -%}</think>{%- endif -%})";
+        common_chat_templates_ptr t1214(common_chat_templates_init(nullptr, tmpl_1214));
+        const auto caps = common_chat_templates_get_caps(t1214.get());
+        assert_equals(json(std::vector<std::string>{ "low", "high", "max" }).dump(), caps.at("reasoning_effort_levels").dump());
+        assert_equals(json::array().dump(), caps.at("reasoning_effort_rejected").dump());
+    }
+    // Official V4.1-Flash (medium=62) advertises ["low", "medium", "high", "max"] and preserves "medium".
+    {
+        const std::string tmpl_v41_med = R"({%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+{%- set effort_map = {"low": 50, "medium": 62, "high": 75, "max": 100} -%}
+{%- if reasoning_effort is string and reasoning_effort in effort_map -%}{%- set budget = effort_map[reasoning_effort] -%}{%- else -%}{{- raise_exception("bad") -}}{%- endif -%}
+{%- for m in messages -%}<｜User｜>{{ m.content }}{%- endfor -%}
+{%- if false -%}<｜DSML｜ calls>{%- endif -%}
+Reasoning Effort: {{ budget }}<｜Assistant｜>{%- if enable_thinking -%}<think>{%- else -%}</think>{%- endif -%})";
+        common_chat_templates_ptr tmed(common_chat_templates_init(nullptr, tmpl_v41_med));
+        const auto caps = common_chat_templates_get_caps(tmed.get());
+        assert_equals(json(std::vector<std::string>{ "low", "medium", "high", "max" }).dump(), caps.at("reasoning_effort_levels").dump());
+        assert_equals(json::array().dump(), caps.at("reasoning_effort_rejected").dump());
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.chat_template_kwargs["reasoning_effort"] = R"("medium")";
+        assert_contains(common_chat_templates_apply(tmed.get(), inputs).prompt.str(), "Reasoning Effort: 62");
+    }
 
     for (const auto & [effort, expected] : std::vector<std::pair<std::string, std::string>>{
              { "minimal", "<｜effort=low｜>" }, { "low", "<｜effort=low｜>" }, { "medium", "" },
