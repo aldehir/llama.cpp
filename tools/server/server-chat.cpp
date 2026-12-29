@@ -331,6 +331,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                     {"json_schema", format},
                 };
                 chatcmpl_body["response_format"]["json_schema"].erase("type");
+                if (!chatcmpl_body["response_format"]["json_schema"].contains("strict")) {
+                    chatcmpl_body["response_format"]["json_schema"]["strict"] = true;
+                }
             } else if (type == "json_object" || type == "text") {
                 chatcmpl_body["response_format"] = format;
             } else if (!type.empty()) {

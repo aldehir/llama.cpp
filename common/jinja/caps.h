@@ -32,6 +32,9 @@ struct caps {
 
     bool supports_object_arguments = false;
 
+    // supports native response_format/json_schema in the template, including alongside tools
+    bool supports_response_format = false;
+
     // for reporting on server
     std::map<std::string, bool> to_map() const;
 

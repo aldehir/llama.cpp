@@ -1698,7 +1698,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     if (!inputs.json_schema.empty()) {
-        params.json_schema = json::parse(inputs.json_schema);
+        params.json_schema        = json::parse(inputs.json_schema);
+        params.json_schema_strict = inputs.json_schema_strict;
     }
 
     params.parallel_tool_calls = inputs.parallel_tool_calls;

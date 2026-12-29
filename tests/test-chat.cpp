@@ -1371,8 +1371,8 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     }
     assert_msg_equals(tc.expect, msg_accum, true);
 
-    // A response format must be enforced by an eager grammar
-    if (!tc.params.json_schema.empty()) {
+    // A response format must be enforced by an eager grammar unless explicitly unconstrained
+    if (!tc.params.json_schema.empty() && !tc.expect_no_grammar) {
         if (chat.grammar.empty()) {
             throw std::runtime_error("json_schema is set but no grammar was produced");
         }
@@ -1674,6 +1674,11 @@ class peg_test_builder {
 
     peg_test_builder & json_schema(const std::string & schema) {
         tc_.params.json_schema = schema;
+        return *this;
+    }
+
+    peg_test_builder & json_schema_strict(bool val) {
+        tc_.params.json_schema_strict = val;
         return *this;
     }
 
@@ -2241,6 +2246,12 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(true, json_schema.at("strict").get<bool>());
         assert_equals(std::string("object"), json_schema.at("schema").at("type").get<std::string>());
         assert_equals(false, json_schema.contains("type"));
+
+        // Responses API text.format json_schema defaults strict to true when omitted
+        json input_default_strict = input;
+        input_default_strict["text"]["format"].erase("strict");
+        json result_default_strict = server_chat_convert_responses_to_chatcmpl(input_default_strict);
+        assert_equals(true, result_default_strict.at("response_format").at("json_schema").at("strict").get<bool>());
 
         input["extra_params"] = {{"seed", 42}, {"min_p", 0.1}};
         json result_extra = server_chat_convert_responses_to_chatcmpl(input);
