@@ -5861,6 +5861,102 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
 
+        // V4.1 response_format strict=false under tool_grammar=OFF attaches no grammar
+        tst.test(std::string("Loose JSON</think>") + R"({"amount": 123.45, "date": "2025-12-03", "extra": true})")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .json_schema(invoice_schema)
+            .json_schema_strict(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_no_grammar()
+            .expect_reasoning("Loose JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03", "extra": true})")
+            .run();
+
+        // Combined tools + response_format (rf strict, tools loose): allows loose tool calls, rejects bad JSON & unclosed think->JSON
+        tst.test(
+               "Look up first.</think>\n\n"
+               "<｜DSML｜ calls>\n"
+               "<｜DSML｜ invoke name=\"special_function\">\n"
+               "<｜DSML｜ parameter name=\"arg1\" string=\"false\">1</｜DSML｜ parameter>\n"
+               "<｜DSML｜ parameter name=\"extra\" string=\"true\">ok</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n"
+               "</｜DSML｜ calls>")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .json_schema_strict(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                R"(Bad JSON</think>{"amount": "not_a_number"})",
+                R"(Unclosed think{"amount": 123.45, "date": "2025-12-03"})",
+            })
+            .expect_reasoning("Look up first.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1, "extra": "ok"})", {} } })
+            .run();
+
+        // Combined tools + response_format (rf loose, tool strict): enforces strict tool schema, keeps final JSON loose
+        {
+            common_chat_tool strict_fn = special_function_tool;
+            strict_fn.strict           = true;
+
+            tst.test(std::string("Done.</think>") + R"({"amount": 123.45, "extra": true})")
+                .enable_thinking(true)
+                .parallel_tool_calls(true)
+                .tools({ strict_fn })
+                .json_schema(invoice_schema)
+                .json_schema_strict(false)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    "Bad tool</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"special_function\">\n<｜DSML｜ parameter name=\"extra\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                })
+                .expect_reasoning("Done.")
+                .expect_content(R"({"amount": 123.45, "extra": true})")
+                .run();
+        }
+
+        // Combined tools + response_format (both loose, auto, parallel): unconstrained
+        tst.test(std::string("Direct answer.</think>") + R"({"amount": 123.45, "date": "2025-12-03"})")
+            .enable_thinking(true)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .json_schema_strict(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_no_grammar()
+            .expect_reasoning("Direct answer.")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // Combined tools + response_format with tool_choice=required forces a tool call
+        tst.test(
+               "Must call.</think>\n\n"
+               "<｜DSML｜ calls>\n"
+               "<｜DSML｜ invoke name=\"special_function\">\n"
+               "<｜DSML｜ parameter name=\"arg1\" string=\"false\">1</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n"
+               "</｜DSML｜ calls>")
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .json_schema(invoice_schema)
+            .json_schema_strict(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                R"(No call</think>{"amount": 123.45, "date": "2025-12-03"})",
+            })
+            .expect_reasoning("Must call.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
         // tool_grammar=OFF on V4.1: leading-space DSML tags with undeclared tool
         tst.test(
                "<｜DSML｜ calls>\n"
@@ -10369,6 +10465,7 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "<｜Assistant｜><think>");
         check(tmpls, continuation_content(),   "<｜Assistant｜><think>I'm thinking</think>Hello, ");
         check(tmpls, continuation_reasoning(), "<｜Assistant｜><think>I'm");
+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_response_format").get<bool>());
     }
 
     const std::string deepseek_v4_reasoning_effort_max = "Reasoning Effort: Absolute maximum";
@@ -10770,6 +10867,7 @@ static void test_deepseek_v4_1_message_fields() {
     // adjust_caps() advertises clean ordered levels and keeps rejected empty so mapped levels reach init().
     {
         const auto caps = common_chat_templates_get_caps(tmpls.get());
+        assert_equals(true, caps.at("supports_response_format").get<bool>());
         assert_equals(json(std::vector<std::string>{ "low", "high", "max" }).dump(), caps.at("reasoning_effort_levels").dump());
         assert_equals(json::array().dump(), caps.at("reasoning_effort_rejected").dump());
     }

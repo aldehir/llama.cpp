@@ -99,11 +99,21 @@ using parser = common_peg_parser;
 //   root           ::= start reasoning #content(.*)
 //
 // Response format:
-//   root            ::= start (thought_or_empty << response_format)
-//   response_format ::= "```json" ws #content(schema(json)) ws "```"             (V3.2)
-//   response_format ::= ("```json" ws #content(schema(json)) ws "```") / #content(schema(json))
+//   root            ::= start (thought_or_empty << response_format)              (constrained)
+//   root            ::= start (thought_or_empty << #content(.*))                 (unconstrained, V4 / V4.1)
+//   response_format ::= "```json" ws #content(rf_value) ws "```"                 (V3.2)
+//   response_format ::= ("```json" ws #content(rf_value) ws "```") / #content(rf_value)
 //                                                                                (V4)
-//   response_format ::= #content(schema(json))                                   (V4.1)
+//   response_format ::= #content(rf_value)                                       (V4.1)
+//   rf_value        ::= schema(json)                                             (strict)
+//   rf_value        ::= json_object                                              (non-strict)
+//
+// Tools + response format (V4 / V4.1, constrained, tool_choice=auto):
+//   root            ::= start (think_branch / (</think>? after_think))           (thinking)
+//   root            ::= start (reasoning_non_think after_think)                  (non-thinking)
+//   think_branch    ::= <think> #reasoning(~until(</think> / "\n\n" fc_open / fc_open))
+//                       ((</think> after_think) / (tc_sep tool_calls))
+//   after_think     ::= (tc_sep tool_calls) / (ws response_format)
 //
 // Tools (constrained):
 //   root           ::= start (reasoning_req << tool_calls)                       (tool_choice=required)
@@ -171,18 +181,20 @@ struct deepseek_parser_builder {
     deepseek_version                      version;
 
     parser build() {
-        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
-            return build_response_format();
-        }
         if (constraints & COMMON_CHAT_CONSTRAIN_TOOLS) {
             return build_tools_constrained();
         }
-        return inputs.has_active_tools()
-            ? build_tools_unconstrained()
-            : start() + reasoning(/* allow_tc_end = */ false) + p.content(p.rest());
+        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
+            return build_response_format();
+        }
+        return build_unconstrained();
     }
 
   private:
+    bool has_native_rf() const {
+        return version >= deepseek_version::v40;
+    }
+
     bool extract_reasoning() const {
         return inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     }
@@ -266,10 +278,12 @@ struct deepseek_parser_builder {
         return reasoning_envelope(allow_tc_end);
     }
 
-    parser build_response_format() {
-        auto think           = reasoning_envelope(/* allow_tc_end = */ false);
-        auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
-        auto response_format = p.rule("response-format", [&]() {
+    parser response_format() {
+        return p.rule("response-format", [&]() {
+            auto value = inputs.is_response_format_strict(has_native_rf())
+                ? p.schema(p.json(), "response-format-schema", inputs.json_schema)
+                : p.json_object();
+            auto response_json = p.content(value);
             if (version >= deepseek_version::v41) {
                 return response_json;
             }
@@ -279,7 +293,10 @@ struct deepseek_parser_builder {
             }
             return fenced;
         });
-        return start() + (think << response_format);
+    }
+
+    parser build_response_format() {
+        return start() + (reasoning_envelope(/* allow_tc_end = */ false) << response_format());
     }
 
     parser build_tools_constrained() {
@@ -292,21 +309,42 @@ struct deepseek_parser_builder {
             return start() + (reasoning_envelope(/* allow_tc_end = */ true) << tool_calls);
         }
 
+        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
+            auto after_think = (tc_sep() + tool_calls) | (p.space() + response_format());
+            if (!inputs.enable_thinking) {
+                return start() + reasoning_envelope(/* allow_tc_end = */ false) + after_think;
+            }
+            auto tc_start     = (p.literal("\n\n") + fc_open()) | fc_open();
+            auto body         = p.until(think_close() | tc_start);
+            auto think_branch = think_open() +
+                (extract_reasoning() ? p.reasoning(body) : body) +
+                ((think_close() + after_think) | (tc_sep() + tool_calls));
+            return start() + (think_branch | (p.optional(think_close()) + after_think));
+        }
+
         return start() +
                reasoning(/* allow_tc_end = */ true) +
                p.content(p.until(content_end(fc_open()))) +
                p.optional(tc_sep() + tool_calls);
     }
 
-    parser build_tools_unconstrained() {
+    parser build_unconstrained() {
+        auto think = inputs.has_response_format()
+            ? reasoning_envelope(/* allow_tc_end = */ inputs.has_active_tools())
+            : reasoning(/* allow_tc_end = */ inputs.has_active_tools());
+        if (!inputs.has_active_tools()) {
+            return start() + (inputs.has_response_format()
+                ? (think << p.content(p.rest()))
+                : (think + p.content(p.rest())));
+        }
+
         auto tool_calls = p.rule("tool-calls", [&]() {
             return fc_open() + p.space() + p.one_or_more(tool_choice_unconstrained()) + fc_close();
         });
-
         auto text = p.content(p.until(content_end(fc_open())));
         auto step = (tc_sep() + tool_calls) | p.content(p.any());
         auto body = text + p.zero_or_more(step + text);
-        return start() + reasoning(/* allow_tc_end = */ true) + body;
+        return start() + think + body;
     }
 
     parser tool_choice_constrained() {
@@ -476,7 +514,7 @@ struct deepseek_dialect final : common_chat_dialect {
     // instead of "function_calls", renders tool results in tool call order and its
     // non-thinking generation prompt ends with a bare </think> instead of an empty
     // <think></think> pair.
-    // V4.1: DSML tag names carry a leading space, e.g. <｜DSML｜ calls>.
+    // V4.1 DSML tag names carry a leading space.
     deepseek_version         version;
     std::vector<std::string> reasoning_effort_levels;
 
@@ -496,11 +534,12 @@ struct deepseek_dialect final : common_chat_dialect {
     const char * name() const override { return "DeepSeek V3.2/V4/V4.1"; }
 
     void adjust_caps(chat_template_caps & caps) const override {
+        if (version >= deepseek_version::v40) {
+            caps.supports_response_format = true;
+        }
         if (!reasoning_effort_levels.empty()) {
-            // V4.1 maps minimal/medium/xhigh onto low/high/max in init(), and official 1017/1214
-            // templates alias none/medium/high/xhigh to budget 75, which makes caps_get emit
-            // ["xhigh", "low", "max"]. Advertise the distinct ordered levels and keep rejected
-            // empty so mapped OpenAI levels reach init().
+            // Official V4.1 1017/1214 templates alias none/medium/high/xhigh to budget 75, making caps_get emit ["xhigh", "low", "max"].
+            // Advertise the distinct ordered levels and keep rejected empty so mapped OpenAI levels reach init().
             caps.supports_reasoning_effort = true;
             caps.reasoning_effort_levels   = reasoning_effort_levels;
             caps.reasoning_effort_rejected.clear();
@@ -541,11 +580,10 @@ common_chat_params deepseek_dialect::init(
     const auto & effective_inputs = v41_inputs ? *v41_inputs : inputs;
 
     std::optional<json> additional_context;
-    if (version >= deepseek_version::v40 && effective_inputs.json_schema.is_object()) {
+    if (version >= deepseek_version::v40 && effective_inputs.has_response_format()) {
         additional_context = json{ { "response_format", effective_inputs.json_schema } };
     }
-    // Map OpenAI effort levels onto the V4.1 template's levels (minimal -> low, xhigh -> max,
-    // and medium -> template default when the template has no distinct medium budget).
+    // Map OpenAI effort levels onto V4.1 template levels (minimal -> low, xhigh -> max, medium -> template default when no distinct medium budget exists).
     if (version >= deepseek_version::v41 && inputs.extra_context.is_object() &&
         inputs.extra_context.contains("reasoning_effort") &&
         inputs.extra_context.at("reasoning_effort").is_string()) {
@@ -609,7 +647,10 @@ common_chat_params deepseek_dialect::init(
         data.prompt.append(data.generation_prompt);
     }
 
-    const auto constraints = effective_inputs.get_constraints();
+    const bool has_native_rf = version >= deepseek_version::v40;
+    const auto constraints   = effective_inputs.get_constraints(
+        /* supports_parallel_tool_calls = */ true,
+        /* supports_native_response_format = */ has_native_rf);
 
     data.parser = build_chat_peg_parser(effective_inputs.specials, [&](common_chat_peg_builder & p) {
         return deepseek_parser_builder{ p, effective_inputs, constraints, version }.build();
