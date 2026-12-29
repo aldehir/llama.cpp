@@ -149,4 +149,47 @@ void test_json_parser(testing &t) {
         t.assert_true("65 levels", parse(65).find("nested more than 64 levels deep") != std::string::npos);
         t.assert_true("100000 levels", parse(100000).find("nested more than 64 levels deep") != std::string::npos);
     });
+
+    t.test("committed JSON", [](testing &t) {
+        common_peg_tokens specials;
+        specials.ids.emplace("<|end|>", 1000);
+        specials.tokens.emplace(1000, common_peg_token{ "<|end|>", LLAMA_TOKEN_ATTR_CONTROL });
+
+        common_peg_parser_builder builder(specials);
+        builder.set_root(builder.tag("obj", builder.json_object(/* committed = */ true)));
+        auto parser = builder.build();
+
+        {
+            common_peg_parse_context ctx(R"({"a": [1, "ok"], "b": true})");
+            auto result = parser.parse(ctx);
+            t.assert_true("valid succeeds", result.success());
+        }
+
+        // Malformed JSON after opening delimiter returns ERROR preserving partial span
+        {
+            std::string input = R"({"a": "ok", invalid)";
+            common_peg_parse_context ctx(input, COMMON_PEG_PARSE_FLAG_LENIENT);
+            auto result = parser.parse(ctx);
+            t.assert_true("malformed returns error", result.error());
+            t.assert_equal("error stops at invalid token", input.find("invalid"), result.end);
+            t.assert_equal("partial AST preserved", (size_t) 1, result.nodes.size());
+            t.assert_equal("partial AST text", std::string(R"({"a": "ok", )"), std::string(ctx.ast.get(result.nodes[0]).text));
+        }
+
+        // Registered special token inside a JSON string returns ERROR at the token boundary
+        {
+            std::string prefix = R"({"a": "hello)";
+            std::string tok    = "<|end|>";
+            std::string suffix = "rest";
+            std::string input  = prefix + tok + suffix;
+            std::vector<llama_token> tokens(input.size(), LLAMA_TOKEN_NULL);
+            tokens[prefix.size()] = 1000;
+
+            common_peg_parse_context ctx(input, tokens, COMMON_PEG_PARSE_FLAG_LENIENT);
+            auto result = parser.parse(ctx);
+            t.assert_true("special token in string returns error", result.error());
+            t.assert_equal("error stops before special token", prefix.size(), result.end);
+            t.assert_equal("partial AST text before special token", prefix, std::string(ctx.ast.get(result.nodes[0]).text));
+        }
+    });
 }

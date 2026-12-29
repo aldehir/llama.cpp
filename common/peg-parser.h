@@ -604,11 +604,12 @@ class common_peg_parser_builder {
     common_peg_parser string_content(char delimiter);
 
     // Creates a complete JSON parser supporting objects, arrays, strings, numbers, booleans, and null.
+    // When committed is true, commits after opening delimiters so invalid JSON returns ERROR with the partial AST preserved rather than backtracking.
     //   value -> object | array | string | number | true | false | null
-    common_peg_parser json();
-    common_peg_parser json_object();
-    common_peg_parser json_string();
-    common_peg_parser json_array();
+    common_peg_parser json(bool committed = false);
+    common_peg_parser json_object(bool committed = false);
+    common_peg_parser json_string(bool committed = false);
+    common_peg_parser json_array(bool committed = false);
     common_peg_parser json_number();
     common_peg_parser json_bool();
     common_peg_parser json_null();

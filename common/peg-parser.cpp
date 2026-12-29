@@ -840,6 +840,11 @@ struct parser_executor {
 
         // Parse string content (without quotes)
         while (pos < ctx.input.size()) {
+            if (pos < ctx.tokens.size() && ctx.tokens[pos] != LLAMA_TOKEN_NULL &&
+                arena.tokens().tokens.count(ctx.tokens[pos])) {
+                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos, pos);
+            }
+
             char c = ctx.input[pos];
 
             if (c == p.delimiter) {
@@ -1666,8 +1671,11 @@ common_peg_parser common_peg_parser_builder::json_number() {
     });
 }
 
-common_peg_parser common_peg_parser_builder::json_string() {
-    return rule("json-string", [this]() {
+common_peg_parser common_peg_parser_builder::json_string(bool committed) {
+    return rule(committed ? "json-string-committed" : "json-string", [this, committed]() {
+        if (committed) {
+            return sequence({literal("\""), commit(), string_content('"'), literal("\"")});
+        }
         return sequence({literal("\""), string_content('"'), literal("\"")});
     });
 }
@@ -1684,9 +1692,22 @@ common_peg_parser common_peg_parser_builder::json_null() {
     });
 }
 
-common_peg_parser common_peg_parser_builder::json_object() {
-    return rule("json-object", [this]() {
+common_peg_parser common_peg_parser_builder::json_object(bool committed) {
+    return rule(committed ? "json-object-committed" : "json-object", [this, committed]() {
         auto ws = space();
+        if (committed) {
+            auto member  = sequence({json_string(true), commit(), ws, literal(":"), commit(), ws, json(true)});
+            auto members = sequence({member, zero_or_more(sequence({ws, literal(","), commit(), ws, member}))});
+            return sequence({
+                literal("{"),
+                commit(),
+                ws,
+                choice({
+                    literal("}"),
+                    sequence({members, ws, literal("}")})
+                })
+            });
+        }
         auto member = sequence({json_string(), ws, literal(":"), ws, json()});
         auto members = sequence({member, zero_or_more(sequence({ws, literal(","), ws, member}))});
         return sequence({
@@ -1700,9 +1721,21 @@ common_peg_parser common_peg_parser_builder::json_object() {
     });
 }
 
-common_peg_parser common_peg_parser_builder::json_array() {
-    return rule("json-array", [this]() {
+common_peg_parser common_peg_parser_builder::json_array(bool committed) {
+    return rule(committed ? "json-array-committed" : "json-array", [this, committed]() {
         auto ws = space();
+        if (committed) {
+            auto elements = sequence({json(true), zero_or_more(sequence({ws, literal(","), commit(), ws, json(true)}))});
+            return sequence({
+                literal("["),
+                commit(),
+                ws,
+                choice({
+                    literal("]"),
+                    sequence({elements, ws, literal("]")})
+                })
+            });
+        }
         auto elements = sequence({json(), zero_or_more(sequence({ws, literal(","), ws, json()}))});
         return sequence({
             literal("["),
@@ -1715,12 +1748,12 @@ common_peg_parser common_peg_parser_builder::json_array() {
     });
 }
 
-common_peg_parser common_peg_parser_builder::json() {
-    return rule("json-value", [this]() {
+common_peg_parser common_peg_parser_builder::json(bool committed) {
+    return rule(committed ? "json-value-committed" : "json-value", [this, committed]() {
         return choice({
-            json_object(),
-            json_array(),
-            json_string(),
+            json_object(committed),
+            json_array(committed),
+            json_string(committed),
             json_number(),
             json_bool(),
             json_null()
