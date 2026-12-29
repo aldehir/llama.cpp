@@ -125,7 +125,8 @@ class common_chat_peg_builder : public common_peg_parser_builder {
                                           const std::string &              gen_call_id_key = "",
                                           const std::vector<std::string> & parameters_order = {},
                                           bool                             accept_openai_wrapper = false,
-                                          const common_chat_tool_choice &  tool_choice = {});
+                                          const common_chat_tool_choice &  tool_choice = {},
+                                          const std::function<bool(size_t)> & is_tool_strict = {});
 
     // Legacy-compatible helper for building XML/tagged style tool calls
     // Used by tests and manual parsers
@@ -153,14 +154,16 @@ class common_chat_peg_builder : public common_peg_parser_builder {
                                                        const std::string &             args_key,
                                                        const std::string &             effective_args_key,
                                                        const std::string &             call_id_key,
-                                                       const std::string &             gen_call_id_key);
+                                                       const std::string &             gen_call_id_key,
+                                                       const std::function<bool(size_t)> & is_tool_strict = {});
 
     common_peg_parser build_json_tools_nested_keys(const common_json & tools,
                                                    const common_chat_tool_choice & tool_choice,
                                                    const std::string &             effective_name_key,
                                                    const std::string &             effective_args_key,
                                                    const std::string &             call_id_key,
-                                                   const std::string &             gen_call_id_key);
+                                                   const std::string &             gen_call_id_key,
+                                                   const std::function<bool(size_t)> & is_tool_strict = {});
 
     common_peg_parser build_json_tools_flat_keys(const common_json &   tools,
                                                  const common_chat_tool_choice &  tool_choice,
@@ -169,7 +172,8 @@ class common_chat_peg_builder : public common_peg_parser_builder {
                                                  const std::string &              call_id_key,
                                                  const std::string &              gen_call_id_key,
                                                  const std::vector<std::string> & parameters_order,
-                                                 bool                             accept_openai_wrapper);
+                                                 bool                             accept_openai_wrapper,
+                                                 const std::function<bool(size_t)> & is_tool_strict = {});
 };
 
 inline common_peg_arena build_chat_peg_parser(

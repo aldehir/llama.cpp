@@ -1641,6 +1641,11 @@ void analyze_tools::extract_call_id_markers() {
         call_id.suffix = "";
     }
 
+    if (call_id.pos == call_id_position::BETWEEN_FUNC_AND_ARGS && !call_id.suffix.empty() &&
+        trim_whitespace(function.name_suffix) == trim_whitespace(call_id.suffix)) {
+        function.name_suffix.clear();
+    }
+
     // When call_id is detected, per_call_end may have been incorrectly set to include
     // the call_id_suffix and sample args. Clear it if it starts with call_id_suffix.
     if (call_id.pos != call_id_position::NONE && !call_id.suffix.empty() &&

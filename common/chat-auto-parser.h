@@ -198,6 +198,7 @@ struct parser_build_context {
     const common_chat_generation_params & inputs;
     common_peg_parser                     reasoning_parser;
     bool                                  extracting_reasoning = false;
+    bool                                  constrained          = true;
     const analyze_reasoning *             reasoning            = nullptr;
     const analyze_content *               content              = nullptr;
 
@@ -371,7 +372,7 @@ struct autoparser {
     void analyze_template(const common_chat_template & tmpl);
 
     // Build the PEG parser for this template
-    common_peg_arena build_parser(const common_chat_generation_params & inputs, const std::string & generation_prompt) const;
+    common_peg_arena build_parser(const common_chat_generation_params & inputs, const std::string & generation_prompt, bool constrained = true) const;
 
   private:
     // Collect tokens from entire analysis to preserve
