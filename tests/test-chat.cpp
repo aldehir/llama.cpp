@@ -3700,6 +3700,181 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("Hello, world!\nWhat's up?")
             .run();
 
+        // tool_grammar=OFF: no grammar when auto + parallel + non-strict;
+        // reordered/missing/extra params, undeclared tool, omitted <tool_call|>
+        tst.test(
+                "<|tool_call>call:shape{path:<|\"|>f.c<|\"|>,extra:true,none_val:null,arr:[1,2]}<tool_call|>"
+                "<|tool_call>call:hallucinated_tool{x:42}")
+            .tools({ shape_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_tool_calls({
+                { "shape", R"({"path": "f.c", "extra": true, "none_val": null, "arr": [1, 2]})", {} },
+                { "hallucinated_tool", R"({"x": 42})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF: stray <|tool_call> in prose stays content, interleaved thoughts between tool calls, unclosed thought at EOF
+        tst.test(
+                "<|channel>thought\nFirst plan<channel|>"
+                "Use <|tool_call>call:foo in docs."
+                "<|tool_call>call:get_time{city:<|\"|>Paris<|\"|>}<tool_call|>"
+                "<|channel>thought\nSecond plan<channel|>"
+                "<|tool_call>call:get_weather{city:<|\"|>London<|\"|>}<tool_call|>"
+                "<|channel>thought\nTrailing unclosed")
+            .tools({ get_time_tool, get_weather_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_no_grammar()
+            .expect_reasoning("First planSecond planTrailing unclosed")
+            .expect_content("Use <|tool_call>call:foo in docs.")
+            .expect_tool_calls({
+                { "get_time", R"({"city": "Paris"})", {} },
+                { "get_weather", R"({"city": "London"})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF with reasoning_format=NONE still parses tool calls
+        tst.test(
+                "<|channel>thought\nThinking<channel|>"
+                "<|tool_call>call:get_time{city:<|\"|>Paris<|\"|>}<tool_call|>")
+            .tools({ get_time_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_no_grammar()
+            .expect_content("<|channel>thought\nThinking<channel|>")
+            .expect_tool_calls({
+                { "get_time", R"({"city": "Paris"})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF with allowed_tools attaches grammar while keeping non-strict args loose
+        {
+            common_chat_tool_choice restricted_auto;
+            restricted_auto.mode    = COMMON_CHAT_TOOL_CHOICE_AUTO;
+            restricted_auto.allowed = { "shape" };
+
+            tst.test(
+                    "<|tool_call>call:shape{path:<|\"|>f.c<|\"|>,extra:7}<tool_call|>")
+                .tools({ shape_tool, get_time_tool })
+                .parallel_tool_calls(true)
+                .tool_choice(restricted_auto)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    "<|tool_call>call:get_time{city:<|\"|>Paris<|\"|>}<tool_call|>",
+                })
+                .expect_tool_calls({
+                    { "shape", R"({"path": "f.c", "extra": 7})", {} },
+                })
+                .run();
+        }
+
+        // tool_grammar=OFF with parallel_tool_calls=false attaches grammar while keeping non-strict args loose
+        tst.test(
+                "<|tool_call>call:shape{path:<|\"|>f.c<|\"|>,extra:7}<tool_call|>")
+            .tools({ shape_tool })
+            .parallel_tool_calls(false)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                "<|tool_call>call:shape{path:<|\"|>f.c<|\"|>}<tool_call|>"
+                "<|tool_call>call:shape{path:<|\"|>g.c<|\"|>}<tool_call|>",
+            })
+            .expect_tool_calls({
+                { "shape", R"({"path": "f.c", "extra": 7})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF with tool_choice=required attaches grammar while keeping non-strict args loose
+        tst.test(
+                "<|tool_call>call:shape{path:<|\"|>f.c<|\"|>,extra:7}<tool_call|>")
+            .tools({ shape_tool })
+            .parallel_tool_calls(true)
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+            .expect_grammar()
+            .expect_tool_calls({
+                { "shape", R"({"path": "f.c", "extra": 7})", {} },
+            })
+            .run();
+
+        // tool_grammar=OFF with mixed strict + non-strict tools attaches grammar:
+        // strict_shape enforces schema/order/required, loose_shape allows loose args
+        {
+            common_chat_tool strict_shape = shape_tool;
+            strict_shape.name             = "strict_shape";
+            strict_shape.strict           = true;
+
+            common_chat_tool loose_shape  = shape_tool;
+            loose_shape.name              = "loose_shape";
+            loose_shape.strict            = false;
+
+            tst.test(
+                    "<|tool_call>call:strict_shape{edits:[],path:<|\"|>f.c<|\"|>}<tool_call|>"
+                    "<|tool_call>call:loose_shape{path:<|\"|>g.c<|\"|>,extra:99}<tool_call|>")
+                .tools({ strict_shape, loose_shape })
+                .parallel_tool_calls(true)
+                .tool_grammar(COMMON_TOOL_GRAMMAR_OFF)
+                .expect_grammar()
+                .expect_grammar_rejects({
+                    "<|tool_call>call:strict_shape{path:<|\"|>f.c<|\"|>}<tool_call|>",
+                })
+                .expect_tool_calls({
+                    { "strict_shape", R"({"edits": [], "path": "f.c"})", {} },
+                    { "loose_shape", R"({"path": "g.c", "extra": 99})", {} },
+                })
+                .run();
+        }
+
+        // tool_grammar=OFF: <channel|> leaked mid-string fails without backtracking to content,
+        // preserving reasoning and the partial unclosed tool call in session.msg()
+        {
+            auto tmpls = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+            common_chat_templates_inputs inputs;
+            inputs.messages           = { { "user", "Write code" } };
+            inputs.tools              = { shape_tool };
+            inputs.parallel_tool_calls = true;
+            inputs.tool_grammar       = COMMON_TOOL_GRAMMAR_OFF;
+            inputs.reasoning_format   = COMMON_REASONING_FORMAT_AUTO;
+            auto params = common_chat_templates_apply(tmpls.get(), inputs);
+
+            auto session = params.start_session();
+            auto m1 = session.feed(common_chat_input("<|channel>thought\nPlan<channel|><|tool_call>call:shape{path:<|\"|>a.c"));
+            assert_equals(std::string("Plan"), m1.reasoning_content);
+            assert_equals((size_t) 1, m1.tool_calls.size());
+            assert_equals(std::string("shape"), m1.tool_calls[0].name);
+            assert_equals(std::string(R"({"path":"a.c)"), m1.tool_calls[0].arguments);
+
+            bool threw = false;
+            try {
+                session.feed(common_chat_input("<channel|>Wait"));
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            assert_equals(true, threw);
+            assert_equals(std::string("Plan"), session.msg().reasoning_content);
+            assert_equals((size_t) 1, session.msg().tool_calls.size());
+            assert_equals(std::string(R"({"path":"a.c)"), session.msg().tool_calls[0].arguments);
+
+            // Blocking finish() also throws while preserving partial state
+            auto blocking = params.start_session();
+            bool blocking_threw = false;
+            try {
+                blocking.finish(common_chat_input("<|channel>thought\nPlan<channel|><|tool_call>call:shape{path:<|\"|>a.c<channel|>Wait"));
+            } catch (const std::exception &) {
+                blocking_threw = true;
+            }
+            assert_equals(true, blocking_threw);
+            assert_equals(std::string("Plan"), blocking.msg().reasoning_content);
+            assert_equals((size_t) 1, blocking.msg().tool_calls.size());
+            assert_equals(std::string(R"({"path":"a.c)"), blocking.msg().tool_calls[0].arguments);
+        }
+
         {
             // additional tests for https://github.com/ggml-org/llama.cpp/pull/21760
             auto tmpls = read_templates("models/templates/google-gemma-4-31B-it.jinja");
