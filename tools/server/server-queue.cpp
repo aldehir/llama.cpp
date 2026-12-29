@@ -387,40 +387,66 @@ void server_queue::cleanup_pending_task(int id_target) {
 //
 
 void server_response::add_waiting_task_id(int id_task) {
-    RES_DBG("add task %d to waiting list. current waiting = %d (before add)\n", id_task, (int) waiting_task_ids.size());
-
     std::unique_lock<std::mutex> lock(mutex_results);
-    waiting_task_ids.insert(id_task);
+    RES_DBG("add task %d to waiting list. current waiting = %d (before add)\n", id_task, (int) waiting_channels.size());
+
+    auto ch = std::make_shared<wait_channel>();
+    ch->closed = !running;
+    waiting_channels[id_task] = std::move(ch);
 }
 
 void server_response::add_waiting_task_ids(const std::unordered_set<int> & id_tasks) {
     std::unique_lock<std::mutex> lock(mutex_results);
+    auto ch = std::make_shared<wait_channel>();
+    ch->closed = !running;
 
     for (const auto & id_task : id_tasks) {
-        RES_DBG("add task %d to waiting list. current waiting = %d (before add)\n", id_task, (int) waiting_task_ids.size());
-        waiting_task_ids.insert(id_task);
+        RES_DBG("add task %d to waiting list. current waiting = %d (before add)\n", id_task, (int) waiting_channels.size());
+        waiting_channels[id_task] = ch;
     }
 }
 
 void server_response::remove_waiting_task_id(int id_task) {
-    RES_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int) waiting_task_ids.size());
-
-    std::unique_lock<std::mutex> lock(mutex_results);
-    waiting_task_ids.erase(id_task);
-    // make sure to clean up all pending results
-    queue_results.erase(
-        std::remove_if(queue_results.begin(), queue_results.end(), [id_task](const server_task_result_ptr & res) {
-            return res->id == id_task;
-        }),
-        queue_results.end());
+    std::shared_ptr<wait_channel> ch;
+    {
+        std::unique_lock<std::mutex> lock(mutex_results);
+        RES_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int) waiting_channels.size());
+        auto it = waiting_channels.find(id_task);
+        if (it != waiting_channels.end()) {
+            ch = std::move(it->second);
+            waiting_channels.erase(it);
+        }
+    }
+    if (ch) {
+        std::unique_lock<std::mutex> ch_lock(ch->mtx);
+        ch->queue.erase(
+            std::remove_if(ch->queue.begin(), ch->queue.end(), [id_task](const server_task_result_ptr & res) {
+                return res->id == id_task;
+            }),
+            ch->queue.end());
+    }
 }
 
 void server_response::remove_waiting_task_ids(const std::unordered_set<int> & id_tasks) {
-    std::unique_lock<std::mutex> lock(mutex_results);
-
-    for (const auto & id_task : id_tasks) {
-        RES_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int) waiting_task_ids.size());
-        waiting_task_ids.erase(id_task);
+    std::vector<std::shared_ptr<wait_channel>> chans;
+    {
+        std::unique_lock<std::mutex> lock(mutex_results);
+        for (const auto & id_task : id_tasks) {
+            RES_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int) waiting_channels.size());
+            auto it = waiting_channels.find(id_task);
+            if (it != waiting_channels.end()) {
+                chans.push_back(std::move(it->second));
+                waiting_channels.erase(it);
+            }
+        }
+    }
+    for (const auto & ch : chans) {
+        std::unique_lock<std::mutex> ch_lock(ch->mtx);
+        ch->queue.erase(
+            std::remove_if(ch->queue.begin(), ch->queue.end(), [&id_tasks](const server_task_result_ptr & res) {
+                return id_tasks.find(res->id) != id_tasks.end();
+            }),
+            ch->queue.end());
     }
 }
 
@@ -433,55 +459,76 @@ static server_task_result_ptr make_result_terminated(const std::unordered_set<in
     return res;
 }
 
-server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
-        condition_results.wait(lock, [&]{
-            return !running || !queue_results.empty();
-        });
-
-        for (size_t i = 0; i < queue_results.size(); i++) {
-            if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
-                server_task_result_ptr res = std::move(queue_results[i]);
-                queue_results.erase(queue_results.begin() + i);
-                return res;
-            }
-        }
-
-        if (!running) {
-            RES_DBG("%s", "queue result stop\n");
-            return make_result_terminated(id_tasks);
+static bool has_matching_result(const std::deque<server_task_result_ptr> & queue, const std::unordered_set<int> & id_tasks) {
+    for (const auto & res : queue) {
+        if (id_tasks.find(res->id) != id_tasks.end()) {
+            return true;
         }
     }
+    return false;
+}
 
-    // should never reach here
+static server_task_result_ptr pop_matching_result(std::deque<server_task_result_ptr> & queue, const std::unordered_set<int> & id_tasks) {
+    for (auto it = queue.begin(); it != queue.end(); ++it) {
+        if (id_tasks.find((*it)->id) != id_tasks.end()) {
+            server_task_result_ptr res = std::move(*it);
+            queue.erase(it);
+            return res;
+        }
+    }
+    return nullptr;
+}
+
+std::shared_ptr<server_response::wait_channel> server_response::get_channel_for(const std::unordered_set<int> & id_tasks) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    for (const auto & id_task : id_tasks) {
+        auto it = waiting_channels.find(id_task);
+        if (it != waiting_channels.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
+}
+
+server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
+    auto ch = get_channel_for(id_tasks);
+    if (!ch) {
+        return make_result_terminated(id_tasks);
+    }
+
+    std::unique_lock<std::mutex> lock(ch->mtx);
+    ch->cv.wait(lock, [&]{
+        return ch->closed || has_matching_result(ch->queue, id_tasks);
+    });
+
+    if (auto res = pop_matching_result(ch->queue, id_tasks)) {
+        return res;
+    }
+
+    RES_DBG("%s", "queue result stop\n");
+    return make_result_terminated(id_tasks);
 }
 
 server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
-
-        for (int i = 0; i < (int) queue_results.size(); i++) {
-            if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
-                server_task_result_ptr res = std::move(queue_results[i]);
-                queue_results.erase(queue_results.begin() + i);
-                return res;
-            }
-        }
-
-        if (!running) {
-            RES_DBG("%s", "queue result stop\n");
-            return make_result_terminated(id_tasks);
-        }
-
-        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
-        if (cr_res == std::cv_status::timeout) {
-            return nullptr;
-        }
+    auto ch = get_channel_for(id_tasks);
+    if (!ch) {
+        return make_result_terminated(id_tasks);
     }
 
-    // should never reach here
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+    std::unique_lock<std::mutex> lock(ch->mtx);
+    if (!ch->cv.wait_until(lock, deadline, [&]{
+        return ch->closed || has_matching_result(ch->queue, id_tasks);
+    })) {
+        return nullptr;
+    }
+
+    if (auto res = pop_matching_result(ch->queue, id_tasks)) {
+        return res;
+    }
+
+    RES_DBG("%s", "queue result stop\n");
+    return make_result_terminated(id_tasks);
 }
 
 server_task_result_ptr server_response::recv(int id_task) {
@@ -492,33 +539,62 @@ server_task_result_ptr server_response::recv(int id_task) {
 void server_response::send(server_task_result_ptr && result) {
     RES_DBG("sending result for task id = %d\n", result->id);
 
-    std::unique_lock<std::mutex> lock(mutex_results);
-    for (const auto & id_task : waiting_task_ids) {
-        if (result->id == id_task) {
-            RES_DBG("task id = %d pushed to result queue\n", result->id);
-
-            queue_results.emplace_back(std::move(result));
-            condition_results.notify_all();
+    std::shared_ptr<wait_channel> ch;
+    {
+        std::unique_lock<std::mutex> lock(mutex_results);
+        auto it = waiting_channels.find(result->id);
+        if (it == waiting_channels.end()) {
             return;
         }
+        ch = it->second;
     }
+
+    {
+        std::unique_lock<std::mutex> ch_lock(ch->mtx);
+        RES_DBG("task id = %d pushed to result queue\n", result->id);
+        ch->queue.emplace_back(std::move(result));
+    }
+    ch->cv.notify_one();
 }
 
 void server_response::broadcast(server_task_result_ptr && result) {
-    std::unique_lock<std::mutex> lock(mutex_results);
-    for (const auto & id_task : waiting_task_ids) {
+    std::vector<std::pair<int, std::shared_ptr<wait_channel>>> targets;
+    {
+        std::unique_lock<std::mutex> lock(mutex_results);
+        targets.reserve(waiting_channels.size());
+        for (const auto & kv : waiting_channels) {
+            targets.emplace_back(kv.first, kv.second);
+        }
+    }
+    for (const auto & [id_task, ch] : targets) {
         RES_DBG("task id = %d pushed to result queue\n", id_task);
         server_task_result_ptr res_copy(result->clone());
         res_copy->id = id_task; // override id with target task id
-        queue_results.emplace_back(std::move(res_copy));
+        {
+            std::unique_lock<std::mutex> ch_lock(ch->mtx);
+            ch->queue.emplace_back(std::move(res_copy));
+        }
+        ch->cv.notify_one();
     }
-    condition_results.notify_all();
 }
 
 void server_response::terminate() {
-    std::unique_lock<std::mutex> lock(mutex_results);
-    running = false;
-    condition_results.notify_all();
+    std::vector<std::shared_ptr<wait_channel>> chans;
+    {
+        std::unique_lock<std::mutex> lock(mutex_results);
+        running = false;
+        chans.reserve(waiting_channels.size());
+        for (const auto & kv : waiting_channels) {
+            chans.push_back(kv.second);
+        }
+    }
+    for (const auto & ch : chans) {
+        {
+            std::unique_lock<std::mutex> ch_lock(ch->mtx);
+            ch->closed = true;
+        }
+        ch->cv.notify_all();
+    }
 }
 
 //

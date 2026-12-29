@@ -5,10 +5,12 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
-#include <vector>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 // struct for managing server tasks
 // in most cases, use server_response_reader to post new tasks and retrieve results
@@ -159,16 +161,21 @@ private:
 // in most cases, use server_response_reader to retrieve results
 struct server_response {
 private:
+    struct wait_channel {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::deque<server_task_result_ptr> queue;
+        bool closed = false;
+    };
+
     bool running = true;
 
-    // for keeping track of all tasks waiting for the result
-    std::unordered_set<int> waiting_task_ids;
-
-    // the main result queue (using ptr for polymorphism)
-    std::vector<server_task_result_ptr> queue_results;
+    // maps each waiting id_task to its reader's wait_channel
+    std::unordered_map<int, std::shared_ptr<wait_channel>> waiting_channels;
 
     std::mutex mutex_results;
-    std::condition_variable condition_results;
+
+    std::shared_ptr<wait_channel> get_channel_for(const std::unordered_set<int> & id_tasks);
 
 public:
     // add the id_task to the list of tasks waiting for response
