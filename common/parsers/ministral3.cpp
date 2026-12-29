@@ -19,9 +19,17 @@ using parser = common_peg_parser;
 //   root         ::= reasoning #content(.*)
 //
 // Response format:
-//   root            ::= thought? << response_format
-//   response_format ::= "```json" ws #content(schema(json)) ws "```"             (Ministral 3)
-//   response_format ::= #content(schema(json))                                   (NemoChonk)
+//   root            ::= thought? << response_format                              (constrained)
+//   root            ::= thought? << #content(.*)                                 (unconstrained, NemoChonk)
+//   response_format ::= "```json" ws #content(rf_value) ws "```"                 (Ministral 3)
+//   response_format ::= #content(rf_value)                                       (NemoChonk)
+//   rf_value        ::= schema(json)                                             (strict)
+//   rf_value        ::= json_object                                              (non-strict)
+//
+// Tools + response format (NemoChonk, constrained, tool_choice=auto):
+//   root            ::= ([THINK] #reasoning(~until([/THINK] / [TOOL_CALLS]))
+//                       (([/THINK] ws (tool_calls / response_format)) / tool_calls))
+//                       / (ws (tool_calls / response_format))
 //
 // Tools (constrained):
 //   root         ::= thought? << tool_calls                                      (tool_choice=required)
@@ -52,15 +60,13 @@ struct ministral_3_parser_builder {
     bool                                  has_json_schema;
 
     parser build() {
-        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
-            return build_response_format();
-        }
         if (constraints & COMMON_CHAT_CONSTRAIN_TOOLS) {
             return build_tools_constrained();
         }
-        return inputs.has_active_tools()
-            ? build_tools_unconstrained()
-            : reasoning(/* allow_tc_end = */ false) + p.content(p.rest());
+        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
+            return build_response_format();
+        }
+        return build_unconstrained();
     }
 
   private:
@@ -93,17 +99,22 @@ struct ministral_3_parser_builder {
         return p.optional(thought(allow_tc_end) + p.space());
     }
 
-    parser build_response_format() {
-        auto think           = p.optional(thought(/* allow_tc_end = */ false));
-        auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
-        auto response_format = p.rule("response-format", [&]() {
+    parser response_format() {
+        return p.rule("response-format", [&]() {
+            auto value = inputs.is_response_format_strict(has_json_schema)
+                ? p.schema(p.json(), "response-format-schema", inputs.json_schema)
+                : p.json_object();
+            auto response_json = p.content(value);
             if (has_json_schema) {
                 return response_json;
             }
             // Ministral 3 emits JSON surrounded by markdown code fences.
             return p.literal("```json") + p.space() + response_json + p.space() + p.literal("```");
         });
-        return think << response_format;
+    }
+
+    parser build_response_format() {
+        return p.optional(thought(/* allow_tc_end = */ false)) << response_format();
     }
 
     parser tool_choice_constrained() {
@@ -139,6 +150,15 @@ struct ministral_3_parser_builder {
             return p.optional(thought(/* allow_tc_end = */ true)) << tool_calls;
         }
 
+        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
+            auto after_think  = p.space() + (tool_calls | response_format());
+            auto body         = p.until(think_close() | tool_calls_token());
+            auto think_branch = think_open() +
+                (extract_reasoning() ? p.reasoning(body) : body) +
+                ((think_close() + after_think) | tool_calls);
+            return think_branch | after_think;
+        }
+
         return reasoning(/* allow_tc_end = */ true) +
                p.content(p.until(tool_calls_token())) +
                p.optional(tool_calls);
@@ -157,14 +177,18 @@ struct ministral_3_parser_builder {
         });
     }
 
-    parser build_tools_unconstrained() {
+    parser build_unconstrained() {
+        auto think = inputs.has_response_format()
+            ? p.optional(thought(/* allow_tc_end = */ inputs.has_active_tools())) + p.space()
+            : reasoning(/* allow_tc_end = */ inputs.has_active_tools());
+        if (!inputs.has_active_tools()) {
+            return think + p.content(p.rest());
+        }
+
         auto tool_calls = p.rule("tool-calls", [&]() {
             return any_tool() + p.zero_or_more(p.space() + any_tool());
         });
-
-        return reasoning(/* allow_tc_end = */ true) +
-               p.content(p.until(tool_calls_token())) +
-               p.optional(tool_calls);
+        return think + p.content(p.until(tool_calls_token())) + p.optional(tool_calls);
     }
 };
 
@@ -175,6 +199,12 @@ struct ministral_3_dialect final : common_chat_dialect {
         : has_json_schema(src.find("json_schema") != std::string::npos) {}
 
     const char * name() const override { return "Ministral/Magistral Large 3"; }
+
+    void adjust_caps(chat_template_caps & caps) const override {
+        if (has_json_schema) {
+            caps.supports_response_format = true;
+        }
+    }
 
     common_chat_params init(
             const common_chat_template & tmpl,
@@ -259,7 +289,9 @@ common_chat_params ministral_3_dialect::init(
         data.prompt.append(data.generation_prompt);
     }
 
-    const auto constraints = inputs.get_constraints();
+    const auto constraints = inputs.get_constraints(
+        /* supports_parallel_tool_calls = */ true,
+        /* supports_native_response_format = */ has_json_schema);
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         return ministral_3_parser_builder{ p, inputs, constraints, has_json_schema }.build();
