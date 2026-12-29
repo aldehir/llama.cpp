@@ -9,17 +9,20 @@ constexpr const char * GEN_PREFIX = "<|im_start|>assistant\n";
 struct qwen3_coder_parser_builder {
     common_chat_peg_builder &             p;
     const common_chat_generation_params & inputs;
+    common_chat_constraints               constraints;
     bool                                  supports_reasoning;
     bool                                  allow_bare_function;
 
-    parser build(bool constrained) {
-        if (inputs.has_response_format()) {
+    parser build() {
+        if (constraints & COMMON_CHAT_CONSTRAIN_RF) {
             return build_response_format();
         }
-        if (inputs.has_active_tools()) {
-            return constrained ? build_tools_constrained() : build_tools_unconstrained();
+        if (constraints & COMMON_CHAT_CONSTRAIN_TOOLS) {
+            return build_tools_constrained();
         }
-        return start() + (reasoning() << p.content(p.rest()));
+        return inputs.has_active_tools()
+            ? build_tools_unconstrained()
+            : start() + (reasoning() << p.content(p.rest()));
     }
 
   private:
@@ -94,7 +97,7 @@ struct qwen3_coder_parser_builder {
         tool_calls |= p.trigger_rule("tool-calls",
             tool_call_open(), p.literal("\n") + tool_call_body_constrained() + more);
 
-        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+        if (inputs.tool_choice.is_required()) {
             // Disallow free-form content before required tool calls so the model cannot stall in prose until max_tokens.
             return start() + (reasoning() << tool_calls);
         }
@@ -435,18 +438,18 @@ common_chat_params qwen3_coder_dialect::init(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto grammar = inputs.get_grammar_mode();
+    const auto constraints = inputs.get_constraints();
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
-        return qwen3_coder_parser_builder{ p, inputs, supports_reasoning, /* allow_bare_function = */ is_qwen3_coder }
-            .build(/* constrained = */ grammar != COMMON_CHAT_GRAMMAR_NONE);
+        return qwen3_coder_parser_builder{ p, inputs, constraints, supports_reasoning, /* allow_bare_function = */ is_qwen3_coder }
+            .build();
     });
 
-    if (grammar != COMMON_CHAT_GRAMMAR_NONE) {
+    if (constraints != COMMON_CHAT_CONSTRAIN_NONE) {
         // The grammar scans for the triggers itself, so the sampler runs it from the first token
         data.grammar_lazy = false;
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, grammar == COMMON_CHAT_GRAMMAR_LAZY);
+            data.parser.build_grammar(builder, inputs.is_grammar_lazy(constraints));
         });
     }
 

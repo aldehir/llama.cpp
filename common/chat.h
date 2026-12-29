@@ -411,10 +411,11 @@ std::string common_chat_format_example(const struct common_chat_templates *     
 
 constexpr const char * COMMON_CHAT_DIALECT_CONTENT_ONLY = "Content-only";
 
-enum common_chat_grammar_mode {
-    COMMON_CHAT_GRAMMAR_NONE,  // no grammar sampler; parser runs best-effort
-    COMMON_CHAT_GRAMMAR_LAZY,  // grammar triggers on tool calls (tool_choice == AUTO)
-    COMMON_CHAT_GRAMMAR_EAGER, // grammar active from token 0 (response_format or tool_choice == REQUIRED)
+enum common_chat_constraints {
+    COMMON_CHAT_CONSTRAIN_NONE         = 0,
+    COMMON_CHAT_CONSTRAIN_TOOLS        = 1 << 0,
+    COMMON_CHAT_CONSTRAIN_RF           = 1 << 1,
+    COMMON_CHAT_CONSTRAIN_TOOLS_AND_RF = COMMON_CHAT_CONSTRAIN_TOOLS | COMMON_CHAT_CONSTRAIN_RF,
 };
 
 struct common_chat_generation_params {
@@ -449,7 +450,7 @@ struct common_chat_generation_params {
     }
 
     bool has_response_format() const {
-        return json_schema.is_object() && !json_schema.empty();
+        return json_schema.is_object();
     }
 
     bool has_active_tools() const {
@@ -480,16 +481,21 @@ struct common_chat_generation_params {
         return any_strict;
     }
 
-    common_chat_grammar_mode get_grammar_mode() const {
+    bool is_grammar_lazy(common_chat_constraints constraints) const {
+        return constraints == COMMON_CHAT_CONSTRAIN_TOOLS && !tool_choice.is_required();
+    }
+
+    common_chat_constraints get_constraints() const {
+        if (has_active_tools() && tool_choice.is_required()) {
+            return COMMON_CHAT_CONSTRAIN_TOOLS;
+        }
         if (has_response_format()) {
-            return COMMON_CHAT_GRAMMAR_EAGER;
+            return COMMON_CHAT_CONSTRAIN_RF;
         }
         if (needs_tool_grammar()) {
-            return tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO
-                ? COMMON_CHAT_GRAMMAR_LAZY
-                : COMMON_CHAT_GRAMMAR_EAGER;
+            return COMMON_CHAT_CONSTRAIN_TOOLS;
         }
-        return COMMON_CHAT_GRAMMAR_NONE;
+        return COMMON_CHAT_CONSTRAIN_NONE;
     }
 };
 
