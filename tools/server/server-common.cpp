@@ -1678,6 +1678,10 @@ json oaicompat_chat_params_parse(
     if (body.contains("reasoning_format")) {
         inputs.reasoning_format = common_reasoning_format_from_name(body.at("reasoning_format").get<std::string>());
     }
+    inputs.tool_grammar = opt.tool_grammar;
+    if (body.contains("tool_grammar")) {
+        inputs.tool_grammar = common_tool_grammar_from_name(body.at("tool_grammar").get<std::string>());
+    }
     inputs.enable_thinking = opt.enable_thinking;
     if (!inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
         if (body.contains("grammar")) {

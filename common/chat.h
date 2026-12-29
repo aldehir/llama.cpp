@@ -226,6 +226,7 @@ struct common_chat_tool {
 
     // withheld from the system prompt, a tool_reference reveals it later in the conversation
     bool defer_loading = false;
+    bool strict        = false;
 };
 
 enum common_chat_tool_choice_mode {
@@ -278,6 +279,7 @@ struct common_chat_templates_inputs {
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_tool_grammar                   tool_grammar        = COMMON_TOOL_GRAMMAR_STRICT;
     bool                                  prompt_hints        = true;
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
@@ -409,10 +411,19 @@ std::string common_chat_format_example(const struct common_chat_templates *     
 
 constexpr const char * COMMON_CHAT_DIALECT_CONTENT_ONLY = "Content-only";
 
+enum common_chat_constraints {
+    COMMON_CHAT_CONSTRAIN_NONE         = 0,
+    COMMON_CHAT_CONSTRAIN_TOOLS        = 1 << 0,
+    COMMON_CHAT_CONSTRAIN_RF           = 1 << 1,
+    COMMON_CHAT_CONSTRAIN_TOOLS_AND_RF = COMMON_CHAT_CONSTRAIN_TOOLS | COMMON_CHAT_CONSTRAIN_RF,
+};
+
 struct common_chat_generation_params {
     common_json                           messages;
     common_json                           tools;
-    common_chat_tool_choice               tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    std::vector<bool>                     tool_strict; // parallel to tools
+    common_chat_tool_choice               tool_choice  = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_tool_grammar                   tool_grammar = COMMON_TOOL_GRAMMAR_STRICT;
     common_json                           json_schema;
     bool                                  parallel_tool_calls = true;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
@@ -436,6 +447,56 @@ struct common_chat_generation_params {
 
     bool has_continuation() const {
         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();
+    }
+
+    bool has_response_format() const {
+        return json_schema.is_object();
+    }
+
+    bool has_active_tools() const {
+        return tools.is_array() && !tools.empty() && tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    }
+
+    bool has_strict_tool() const {
+        bool any_strict = false;
+        common_chat_foreach_tool(tools, tool_choice, [&](size_t tool_index, const common_json &) {
+            if (tool_index < tool_strict.size() && tool_strict[tool_index]) {
+                any_strict = true;
+            }
+        });
+        return any_strict;
+    }
+
+    bool allow_undeclared_tools() const {
+        return tool_grammar == COMMON_TOOL_GRAMMAR_LOOSE &&
+               tool_choice.allowed.empty() &&
+               !has_strict_tool();
+    }
+
+    bool is_tool_strict(size_t tool_index) const {
+        return tool_grammar == COMMON_TOOL_GRAMMAR_STRICT ||
+               (tool_index < tool_strict.size() && tool_strict[tool_index]);
+    }
+
+    bool is_grammar_lazy(common_chat_constraints constraints) const {
+        return constraints == COMMON_CHAT_CONSTRAIN_TOOLS && !tool_choice.is_required();
+    }
+
+    common_chat_constraints get_constraints() const {
+        if (has_active_tools() && tool_choice.is_required()) {
+            return COMMON_CHAT_CONSTRAIN_TOOLS;
+        }
+        if (has_response_format()) {
+            return COMMON_CHAT_CONSTRAIN_RF;
+        }
+        if (has_active_tools() && (
+                tool_grammar != COMMON_TOOL_GRAMMAR_OFF ||
+                !tool_choice.allowed.empty() ||
+                !parallel_tool_calls ||
+                has_strict_tool())) {
+            return COMMON_CHAT_CONSTRAIN_TOOLS;
+        }
+        return COMMON_CHAT_CONSTRAIN_NONE;
     }
 };
 
@@ -515,6 +576,9 @@ class common_chat_session {
 // used by arg and server
 const char *            common_reasoning_format_name(common_reasoning_format format);
 common_reasoning_format common_reasoning_format_from_name(const std::string & format);
+
+const char *        common_tool_grammar_name(common_tool_grammar mode);
+common_tool_grammar common_tool_grammar_from_name(const std::string & mode);
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools);
 
