@@ -279,7 +279,7 @@ struct common_chat_templates_inputs {
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
-    common_tool_grammar                   tool_grammar        = COMMON_TOOL_GRAMMAR_ON;
+    common_tool_grammar                   tool_grammar        = COMMON_TOOL_GRAMMAR_STRICT;
     bool                                  prompt_hints        = true;
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
@@ -423,7 +423,7 @@ struct common_chat_generation_params {
     common_json                           tools;
     std::vector<bool>                     tool_strict; // parallel to tools
     common_chat_tool_choice               tool_choice  = COMMON_CHAT_TOOL_CHOICE_AUTO;
-    common_tool_grammar                   tool_grammar = COMMON_TOOL_GRAMMAR_ON;
+    common_tool_grammar                   tool_grammar = COMMON_TOOL_GRAMMAR_STRICT;
     common_json                           json_schema;
     bool                                  parallel_tool_calls = true;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
@@ -457,21 +457,7 @@ struct common_chat_generation_params {
         return tools.is_array() && !tools.empty() && tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     }
 
-    bool is_tool_strict(size_t tool_index) const {
-        return tool_grammar == COMMON_TOOL_GRAMMAR_ON ||
-               (tool_index < tool_strict.size() && tool_strict[tool_index]);
-    }
-
-    bool needs_tool_grammar() const {
-        if (!has_active_tools()) {
-            return false;
-        }
-        if (tool_grammar == COMMON_TOOL_GRAMMAR_ON ||
-            tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ||
-            !tool_choice.allowed.empty() ||
-            !parallel_tool_calls) {
-            return true;
-        }
+    bool has_strict_tool() const {
         bool any_strict = false;
         common_chat_foreach_tool(tools, tool_choice, [&](size_t tool_index, const common_json &) {
             if (tool_index < tool_strict.size() && tool_strict[tool_index]) {
@@ -479,6 +465,17 @@ struct common_chat_generation_params {
             }
         });
         return any_strict;
+    }
+
+    bool allow_undeclared_tools() const {
+        return tool_grammar == COMMON_TOOL_GRAMMAR_LOOSE &&
+               tool_choice.allowed.empty() &&
+               !has_strict_tool();
+    }
+
+    bool is_tool_strict(size_t tool_index) const {
+        return tool_grammar == COMMON_TOOL_GRAMMAR_STRICT ||
+               (tool_index < tool_strict.size() && tool_strict[tool_index]);
     }
 
     bool is_grammar_lazy(common_chat_constraints constraints) const {
@@ -492,7 +489,11 @@ struct common_chat_generation_params {
         if (has_response_format()) {
             return COMMON_CHAT_CONSTRAIN_RF;
         }
-        if (needs_tool_grammar()) {
+        if (has_active_tools() && (
+                tool_grammar != COMMON_TOOL_GRAMMAR_OFF ||
+                !tool_choice.allowed.empty() ||
+                !parallel_tool_calls ||
+                has_strict_tool())) {
             return COMMON_CHAT_CONSTRAIN_TOOLS;
         }
         return COMMON_CHAT_CONSTRAIN_NONE;

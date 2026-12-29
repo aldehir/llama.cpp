@@ -1219,8 +1219,12 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
 
 const char * common_tool_grammar_name(common_tool_grammar mode) {
     switch (mode) {
-        case COMMON_TOOL_GRAMMAR_ON:
-            return "on";
+        case COMMON_TOOL_GRAMMAR_STRICT:
+            return "strict";
+        case COMMON_TOOL_GRAMMAR_NAMES:
+            return "names";
+        case COMMON_TOOL_GRAMMAR_LOOSE:
+            return "loose";
         case COMMON_TOOL_GRAMMAR_OFF:
             return "off";
         default:
@@ -1229,8 +1233,14 @@ const char * common_tool_grammar_name(common_tool_grammar mode) {
 }
 
 common_tool_grammar common_tool_grammar_from_name(const std::string & mode) {
-    if (mode == "on") {
-        return COMMON_TOOL_GRAMMAR_ON;
+    if (mode == "strict") {
+        return COMMON_TOOL_GRAMMAR_STRICT;
+    }
+    if (mode == "names") {
+        return COMMON_TOOL_GRAMMAR_NAMES;
+    }
+    if (mode == "loose") {
+        return COMMON_TOOL_GRAMMAR_LOOSE;
     }
     if (mode == "off") {
         return COMMON_TOOL_GRAMMAR_OFF;

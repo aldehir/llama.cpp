@@ -3945,9 +3945,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK"));
     add_opt(common_arg(
-        {"--tool-grammar"}, "[on|off]",
-        "controls whether a grammar sampler constrains tool calls ('on' or 'off', default: 'on');\n"
-        "when 'off', grammar is skipped unless tool_choice restricts tools, parallel_tool_calls is false, or a tool sets strict=true",
+        {"--tool-grammar"}, "[strict|names|loose|off]",
+        "controls whether a grammar sampler constrains tool calls ('strict', 'names', 'loose', or 'off', default: 'strict');\n"
+        "- strict: always constrain framing, declared names, and JSON Schema on all tools\n"
+        "- names: always constrain framing and declared names, enforcing JSON Schema only on tools with strict=true\n"
+        "- loose: always constrain framing and syntax while allowing undeclared tool names (unless strict=true or allowed tools are set)\n"
+        "- off: skip grammar unless tool_choice restricts tools, parallel_tool_calls is false, or a tool sets strict=true",
         [](common_params & params, const std::string & value) {
             params.tool_grammar = common_tool_grammar_from_name(value);
         }

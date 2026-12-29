@@ -71,8 +71,6 @@ struct qwen3_coder_parser_builder {
         return start() + (think << response_format);
     }
 
-    // Grammar-constrained framing: exact <tool_call> delimiters, closed set of allowed tools,
-    // required/parallel constraints enforced by the sampler, and per-tool strict vs. loose bodies.
     parser build_tools_constrained() {
         auto more       = inputs.parallel_tool_calls ? p.zero_or_more(tool_call_constrained()) : p.eps();
         auto starts     = tool_call_open();
@@ -105,8 +103,6 @@ struct qwen3_coder_parser_builder {
         return start() + (reasoning() << p.content(p.until(content_end(starts))) << p.optional(tool_calls));
     }
 
-    // Unconstrained (parse-only) framing: no grammar sampler is active, so every tool is loose,
-    // undeclared tools are accepted, delimiters are tolerant, and stray tags fall back to content.
     parser build_tools_unconstrained() {
         auto more   = p.zero_or_more(tool_call_unconstrained());
         auto starts = tool_call_open();
@@ -148,6 +144,10 @@ struct qwen3_coder_parser_builder {
                     return p.tool(func_open(p.literal(name)) + tool_body_constrained(tool_index, function));
                 });
             });
+            if (inputs.allow_undeclared_tools()) {
+                choice |= any_tool();
+                return p.gbnf(choice, "tool-any");
+            }
             return choice;
         });
     }
@@ -206,8 +206,8 @@ struct qwen3_coder_parser_builder {
             } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
                 arg_value = arg_string_strict();
             } else {
-                // The string alternative accepts any text, so the grammar only keeps the raw string
-                // rule. The parser still tries the JSON alternatives first to type the value.
+                // The string alternative accepts any text, so the grammar only keeps the raw string rule.
+                // The parser still tries the JSON alternatives first to type the value.
                 auto json_value = json_value_for_types(types);
                 arg_value = p.gbnf(p.atomic(p.literal("\n") + p.tool_arg_json_value(json_value) + arg_close_strict()) | arg_string_strict(), "xml-arg-string");
             }
@@ -225,8 +225,7 @@ struct qwen3_coder_parser_builder {
         return p.literal("\n") + p.tool_args(args) + func_close_strict();
     }
 
-    // Loose tool bodies can also appear inside a grammar-constrained request (e.g. mixed strict/loose
-    // tools or tool_choice=required with --tool-grammar off), so their GBNF collapses to xml-arg-any*.
+    // Loose tool bodies can appear in grammar-constrained requests, so their GBNF collapses to xml-arg-any*.
     parser loose_tool_body(const json & function) {
         auto loose_args = p.choice();
 

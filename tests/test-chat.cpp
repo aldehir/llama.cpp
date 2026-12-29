@@ -4623,6 +4623,44 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 })
                 .run();
         }
+
+        // tool_grammar=NAMES: constrains framing & declared names while keeping non-strict args loose
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=extra>\n99\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_NAMES)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                "<tool_call>\n<function=undeclared_fn>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+            })
+            .expect_tool_calls({
+                { "special_function", R"({"extra": 99})", {} },
+            })
+            .run();
+
+        // tool_grammar=LOOSE: constrains framing while allowing undeclared tool names
+        tst.test(
+               "<tool_call>\n"
+               "<function=undeclared_fn>\n"
+               "<parameter=x>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .parallel_tool_calls(true)
+            .tool_grammar(COMMON_TOOL_GRAMMAR_LOOSE)
+            .expect_grammar()
+            .expect_grammar_rejects({
+                "<tool_call>\nnot a function tag\n</tool_call>",
+            })
+            .expect_tool_calls({
+                { "undeclared_fn", R"({"x": 1})", {} },
+            })
+            .run();
     }
     {
         // Raon-1 mini: ChatML turns, an explicit <think> envelope on every assistant turn and Qwen3-Coder style XML tool calls

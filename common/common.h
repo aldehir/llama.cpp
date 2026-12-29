@@ -465,7 +465,9 @@ enum common_reasoning_format {
 };
 
 enum common_tool_grammar {
-    COMMON_TOOL_GRAMMAR_ON,
+    COMMON_TOOL_GRAMMAR_STRICT,
+    COMMON_TOOL_GRAMMAR_NAMES,
+    COMMON_TOOL_GRAMMAR_LOOSE,
     COMMON_TOOL_GRAMMAR_OFF,
 };
 
@@ -721,7 +723,7 @@ struct common_params {
     bool prompt_hints = true;
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-    common_tool_grammar     tool_grammar     = COMMON_TOOL_GRAMMAR_ON;
+    common_tool_grammar     tool_grammar     = COMMON_TOOL_GRAMMAR_STRICT;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
