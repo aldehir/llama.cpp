@@ -1570,8 +1570,9 @@ json oaicompat_chat_params_parse(
         llama_params["stop"] = json_value(body, "stop", json::array());
     }
 
-    auto json_schema = json_value(body, "json_schema", json());
-    auto grammar = json_value(body, "grammar", std::string());
+    auto json_schema        = json_value(body, "json_schema", json());
+    bool json_schema_strict = true;
+    auto grammar            = json_value(body, "grammar", std::string());
     if (!json_schema.is_null() && !grammar.empty()) {
         throw std::runtime_error("Cannot use both json_schema and grammar");
     }
@@ -1587,9 +1588,11 @@ json oaicompat_chat_params_parse(
         } else if (response_type == "json_schema") {
             if (response_format.contains("json_schema")) {
                 auto schema_wrapper = json_value(response_format, "json_schema", json::object());
-                json_schema = json_value(schema_wrapper, "schema", json::object());
+                json_schema         = json_value(schema_wrapper, "schema", json::object());
+                json_schema_strict  = json_value(schema_wrapper, "strict", false);
             } else {
-                json_schema = json_value(response_format, "schema", json::object());
+                json_schema         = json_value(response_format, "schema", json::object());
+                json_schema_strict  = json_value(response_format, "strict", false);
             }
         } else if (!response_type.empty() && response_type != "text") {
             throw std::invalid_argument("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + response_type);
@@ -1650,6 +1653,7 @@ json oaicompat_chat_params_parse(
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
     inputs.prompt_hints           = json_value(body, "prompt_hints", opt.prompt_hints);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
+    inputs.json_schema_strict     = json_schema_strict;
     inputs.grammar                = grammar;
     inputs.use_jinja              = opt.use_jinja;
     inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
@@ -1687,8 +1691,7 @@ json oaicompat_chat_params_parse(
         if (body.contains("grammar")) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
         }
-        if (!json_schema.is_null()) {
-            // only a few models natively support response_format and tools, but none have support yet
+        if (!json_schema.is_null() && !caps.at("supports_response_format").get<bool>()) {
             throw std::invalid_argument("Cannot use response_format or json_schema with tools.");
         }
     }
@@ -1784,6 +1787,8 @@ json oaicompat_chat_params_parse(
     }
     if (!out_chat.grammar.empty()) {
         llama_params.erase("grammar");
+    }
+    if (!inputs.json_schema.empty()) {
         llama_params.erase("json_schema");
     }
 

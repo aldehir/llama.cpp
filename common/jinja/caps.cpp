@@ -138,6 +138,7 @@ std::map<std::string, bool> caps::to_map() const {
         {"supports_preserve_reasoning", supports_preserve_reasoning},
         {"supports_reasoning_effort", supports_reasoning_effort},
         {"supports_object_arguments", supports_object_arguments},
+        {"supports_response_format", supports_response_format},
     };
 }
 
